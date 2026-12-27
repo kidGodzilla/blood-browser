@@ -1,0 +1,222 @@
+/// `Blood.attachFramebuffer`: raw premultiplied RGBA8 frames written directly into a
+/// caller-owned shared-memory file for low-latency native GUI shells.
+namespace app
+
+priv struct Framebuffer {
+    session: u32
+    fd: i32 = -1
+    slot_bytes: u64 = 0
+    slots: u32 = 2
+    /// Minimum nanoseconds between frames (`16_000_000` ~= 60 fps).
+    gap: u64 = 16_000_000
+    /// Optional downscale cap in physical pixels, 0 for native viewport * DPR.
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// In-flight frames awaiting `Blood.framebufferAck`, and backpressure cap.
+    waiting: u64 = 0
+    most: u64 = 1
+    sent: u64 = 0
+    /// Last rendered document state, pixel hash (for canvas-only polls), and timestamp.
+    marks: u64 = 0
+    hash: u64 = 0
+    at: u64 = 0
+    dirty: bool = true
+}
+
+priv const FB_MIN_SLOT: u64 = 4096
+priv const FB_MAX_SLOT: u64 = 268_435_456
+priv const FB_LOOK: u64 = 250_000_000
+
+priv fn fb_detach_session(mut c: Cdp, session: u32) needs { Replies } {
+    for i in 0..c.fbs.len() {
+        if c.fbs[i].session == session && c.fbs[i].fd >= 0 {
+            Replies.fb_close(c.fbs[i].fd)
+            c.fbs[i].fd = -1
+        }
+    }
+    c.fbs.retain { x => x.session != session }
+}
+
+priv fn fb_close_all(mut c: Cdp) needs { Replies } {
+    for i in 0..c.fbs.len() {
+        if c.fbs[i].fd >= 0 {
+            Replies.fb_close(c.fbs[i].fd)
+            c.fbs[i].fd = -1
+        }
+    }
+    c.fbs.clear()
+}
+
+priv fn fb_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> str needs { Replies } fails { CdpError } {
+    let _ = p
+    match method {
+        "Blood.attachFramebuffer" => {
+            let path = j_str(v, "path")
+            if path.is_empty() { fail cdp_params("path is required") }
+            let slot_bytes = j_num(v, "slotBytes", 0.0).to_u64()
+            if slot_bytes < FB_MIN_SLOT || slot_bytes > FB_MAX_SLOT {
+                fail cdp_params("slotBytes must be between $FB_MIN_SLOT and $FB_MAX_SLOT")
+            }
+            let slots = std.f64.clamp(j_num(v, "slots", 2.0), 2.0, 4.0).to_u32()
+            let min_ms = std.f64.clamp(j_num(v, "minIntervalMs", 16.0), 1.0, 1000.0).to_u64()
+            let default_most = std.num.max(1u64, (slots - 1).to_u64())
+            let most = std.f64.clamp(j_num(v, "maxFramesInFlight", default_most.to_f64()), 1.0, slots.to_f64()).to_u64()
+            let total = slot_bytes * slots.to_u64()
+            fb_detach_session(mut c, session)
+            if c.fbs.len() >= 16 { fail cdp_fail("Too many framebuffers") }
+            let fd = Replies.fb_open(path, total)
+            if fd < 0 { fail cdp_fail("Unable to open framebuffer file (must exist, not be a symlink, and be at least $total bytes)") }
+            c.fbs.push(Framebuffer {
+                session, fd, slot_bytes, slots
+                gap: min_ms * 1_000_000
+                width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
+                most
+            })
+            "{\"ok\":true,\"slots\":$slots,\"slotBytes\":$slot_bytes,\"minIntervalMs\":$min_ms,\"maxFramesInFlight\":$most}"
+        }
+        "Blood.detachFramebuffer" => {
+            fb_detach_session(mut c, session)
+            "{}"
+        }
+        "Blood.framebufferAck" => {
+            for x in mut c.fbs {
+                if x.session == session && x.waiting > 0 { x.waiting -= 1 }
+            }
+            "{}"
+        }
+        _ => fail unknown(method)
+    }
+}
+
+/// Paint any attached framebuffers that are due. Returns the next wake timestamp or `std.u64.MAX`.
+priv fn fb_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Replies } {
+    if c.fbs.is_empty() { return std.u64.MAX }
+    let now = std.perf.now_ns()
+    let next = std.u64.MAX
+    if !c.frames[0].seen.commit {
+        for x in c.fbs { next = std.num.min(next, now + x.gap) }
+        return next
+    }
+    let marks = page_marks(mut p)
+    for i in 0..c.fbs.len() {
+        let gap = c.fbs[i].gap
+        if c.fbs[i].waiting >= c.fbs[i].most { continue }
+        let due = c.fbs[i].at + gap
+        if c.fbs[i].sent > 0 && now < due {
+            next = std.num.min(next, due)
+            continue
+        }
+        let changed = c.fbs[i].dirty || c.fbs[i].sent == 0 || c.fbs[i].marks != marks
+        if !changed {
+            let look_due = c.fbs[i].at + FB_LOOK
+            if now < look_due {
+                next = std.num.min(next, look_due)
+                continue
+            }
+        }
+        fb_one(mut c, mut p, i, marks, changed)
+        let after = std.perf.now_ns()
+        next = std.num.min(next, after + (if c.fbs[i].waiting < c.fbs[i].most { gap } else { FB_LOOK }))
+    }
+    next
+}
+
+priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) needs { std.tasks.Tasks, Replies } {
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    let was = p.host.o.scale
+    let fit = zoom.to_f64()
+    if c.fbs[i].width > 0.0 { fit = std.f64.min(fit, c.fbs[i].width / (size.w * was).to_f64()) }
+    if c.fbs[i].height > 0.0 { fit = std.f64.min(fit, c.fbs[i].height / (size.h * was).to_f64()) }
+    let dpr = was * fit.to_f32()
+    p.host.o.scale = dpr
+    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
+    let shot = try {
+        let area = p.screenshot_clip(web.ShotOptions { clip: .Some(clip), transparent: c.transparent })?
+        screenshot(mut p, area, c.transparent)?
+    }
+    p.host.o.scale = was
+    let page_sz = p.host.view.tree.page
+    let content_w = std.f32.max(page_sz.w, size.w)
+    let content_h = std.f32.max(page_sz.h, size.h)
+    c.fbs[i].at = std.perf.now_ns()
+    c.fbs[i].marks = marks
+    c.fbs[i].dirty = false
+    let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
+    if !changed {
+        let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+        if c.fbs[i].sent > 0 && hash == c.fbs[i].hash { return }
+        c.fbs[i].hash = hash
+    } else {
+        c.fbs[i].hash = 0
+    }
+    let session = c.fbs[i].session
+    let at = p.host.io.now_ms() / 1000.0
+    if px.len() > c.fbs[i].slot_bytes {
+        c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":${px.len()},\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"timestamp\":${num(at)}}")
+        return
+    }
+    let slot = (c.fbs[i].sent % c.fbs[i].slots.to_u64()).to_u32()
+    let offset = slot.to_u64() * c.fbs[i].slot_bytes
+    if !Replies.fb_write(c.fbs[i].fd, offset, px) { return }
+    c.fbs[i].sent += 1
+    c.fbs[i].waiting += 1
+    let seq = c.fbs[i].sent
+    c.emit_to(session, "Blood.framebufferReady", "{\"seq\":$seq,\"overflow\":false,\"slot\":$slot,\"offset\":$offset,\"byteLength\":${px.len()},\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"timestamp\":${num(at)}}")
+}
+
+/// Resolve the CSS cursor and link URL under `(doc, node)`.
+priv fn pointer_info(mut p: web.Page, doc: u32, node: base.NodeId) -> (str, str) {
+    if node.is_none() || doc >= p.host.documents() { return ("default", "") }
+    let back = p.host.at
+    p.host.enter(doc)
+    defer { p.host.enter(back) }
+    if p.host.view.retired { return ("default", "") }
+    p.host.ensure_style()
+    let is_text = p.host.doc.at(node).kind is .Text
+    let el = node
+    while el.is_some() && !(p.host.doc.at(el).kind is .Element) { el = p.host.doc.at(el).parent }
+    let cursor = "auto"
+    if el.is_some() {
+        let s = css.style_id(p.host.view.styles, el, .None)
+        if s != css.NO_STYLE {
+            let raw = p.host.view.styles.texts[p.host.view.styles.pool[s].text].cursor
+            if !raw.is_empty() { cursor = raw.clone() }
+        }
+    }
+    let hover = ""
+    let cur = el
+    while cur.is_some() {
+        let k = p.host.doc.at(cur)
+        if k.kind is .Element && k.ns is .Html && (k.name == base.atom.A || k.name == base.atom.AREA) {
+            if p.host.doc.attr(cur, base.atom.HREF) is .Some(raw_href) {
+                let trimmed = raw_href.trim()
+                if !trimmed.is_empty() {
+                    hover = match try std.url.resolve(p.host.doc.url, trimmed) {
+                        .Ok(u) => u.text.clone()
+                        .Err(_) => base.own(trimmed)
+                    }
+                }
+                break
+            }
+        }
+        cur = k.parent
+    }
+    if cursor == "auto" {
+        cursor = if !hover.is_empty() { "pointer" } else if is_text { "text" } else { "default" }
+    }
+    (cursor, hover)
+}
+
+/// Update hovered cursor/link state and notify attached framebuffer sessions on change.
+priv fn fb_pointer_update(mut c: Cdp, mut p: web.Page, doc: u32, node: base.NodeId) {
+    let (cursor, hover) = pointer_info(mut p, doc, node)
+    if cursor == c.input.cursor && hover == c.input.hover_url { return }
+    c.input.cursor = cursor.clone()
+    c.input.hover_url = hover.clone()
+    let payload = "{\"cursor\":${q(cursor)},\"hoverUrl\":${q(hover)}}"
+    for i in 0..c.fbs.len() {
+        c.emit_to(c.fbs[i].session, "Blood.pointerState", payload)
+    }
+}

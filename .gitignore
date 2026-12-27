@@ -1,6 +1,8 @@
 .blood/
 /target/
 /out/
+/stage/
+/dist/
 *.o
 node_modules/
 /third_party/checkouts/
