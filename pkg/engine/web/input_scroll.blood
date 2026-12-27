@@ -104,3 +104,57 @@ priv fn textarea_size(mut h: Host, n: base.NodeId, ts: css.TextStyle, width: f32
     let end = label.floor_char_boundary(std.num.min(len, 1048576))
     paint.editor_size(mut h.db, ts, label[..end], width, wrap)
 }
+
+/// Viewport-relative caret rectangle `(x, y, w, h)` for a focused text `<input>` or `<textarea>`.
+pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
+    let n = input_focused(h)
+    if n.is_none() || !connected(h.doc, n) || !is_field(h.doc, n) { return .None }
+    let is_ta = h.doc.is_element(n, base.atom.TEXTAREA)
+    if !is_ta && !input_scrolls(h.doc, n) && input_type(h.doc, n) != "number" { return .None }
+    h.ensure_layout()
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE || b >= h.view.tree.boxes.len() { return .None }
+    let box = h.view.tree.boxes[b]
+    if box.style >= h.view.styles.pool.len() { return .None }
+    let text_ix = h.view.styles.pool[box.style].text
+    if text_ix >= h.view.styles.texts.len() { return .None }
+    let ts = h.view.styles.texts[text_ix].clone()
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    let dirty = ix < h.html_api.data.len() && h.html_api.data[ix].dirty
+    let start_u: u32 = if ix < h.html_api.data.len() { h.html_api.data[ix].start } else { 0 }
+    let end_u: u32 = if ix < h.html_api.data.len() { h.html_api.data[ix].end } else { 0 }
+    if start_u != end_u { return .None }
+    let r = bounding_rect(mut h, n)
+    let inner_x = r.x + box.border.l + box.padding.l
+    let inner_y = r.y + box.border.t + box.padding.t
+    let inner_w = std.f32.max(1.0, box.client_width() - box.padding.l - box.padding.r)
+    let inner_h = std.f32.max(1.0, box.h - box.border.t - box.border.b - box.padding.t - box.padding.b)
+    if is_ta {
+        let value = if dirty { h.html_api.data[ix].value.clone() } else { html_lf(child_text(h.doc, n)) }
+        let byte_pos = unit_to_byte(value, start_u)
+        let wrap = lower(ha(h.doc, n, "wrap")) != "off"
+        let (cx, cy, ch) = paint.editor_caret_pos(mut h.db, ts, value, inner_w / ts.zoom, wrap, byte_pos)
+        let x = inner_x - box.scroll_x + cx * ts.zoom
+        let y = inner_y - box.scroll_y + cy * ts.zoom
+        let ch_z = ch * ts.zoom
+        if x < r.x + box.border.l - 1.0 || x > r.x + r.w - box.border.r + 1.0 { return .None }
+        if y + ch_z < r.y + box.border.t || y > r.y + r.h - box.border.b { return .None }
+        return .Some(base.Rect { x, y, w: 1.5, h: ch_z })
+    }
+    let raw_val = if dirty { h.html_api.data[ix].value.clone() } else { base.own(ha(h.doc, n, "value")) }
+    let byte_pos = unit_to_byte(raw_val, start_u)
+    let prefix = if input_type(h.doc, n) == "password" {
+        let dots = ""
+        for _ch in raw_val[..byte_pos].chars() { dots.push("•") }
+        dots
+    } else { base.own(raw_val[..byte_pos]) }
+    let query = fonts.Query { families: ts.families.clone(), weight: ts.weight, slant: ts.slant, stretch: ts.stretch }
+    let opts = fonts.ShapeOptions { size: ts.size, letter_spacing: ts.letter_spacing, word_spacing: ts.word_spacing }
+    let face = h.db.select(query, 32)
+    let w = if prefix.is_empty() { 0.0 } else { h.db.shape(prefix, face, opts).width }
+    let x = inner_x - box.scroll_x + w
+    let caret_h = std.f32.min(inner_h, std.f32.max(ts.size * 1.25, 12.0))
+    let y = inner_y + std.f32.max(0.0, (inner_h - caret_h) * 0.5)
+    if x < r.x + box.border.l - 1.0 || x > r.x + r.w - box.border.r + 1.0 { return .None }
+    .Some(base.Rect { x, y, w: 1.5, h: caret_h })
+}

@@ -11,6 +11,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tungstenite::Message;
 
+#[derive(Debug, Clone, Copy)]
+pub struct CaretRect {
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct FrameReady {
     pub session_id: String,
@@ -31,6 +38,7 @@ pub struct FrameReady {
     pub content_height: f32,
     pub cursor: String,
     pub hover_url: String,
+    pub caret: Option<CaretRect>,
 }
 
 #[derive(Debug, Clone)]
@@ -868,6 +876,13 @@ fn handle_event(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                caret: p.get("caret").and_then(|c| {
+                    Some(CaretRect {
+                        x: c.get("x")?.as_f64()? as f32,
+                        y: c.get("y")?.as_f64()? as f32,
+                        h: c.get("h")?.as_f64()? as f32,
+                    })
+                }),
             };
             let _ = ev_tx.send(EngineEvent::FrameReady(f));
             true

@@ -95,7 +95,7 @@ priv fn mouse_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { Cd
     if kind == "mouseMoved" && q.buttons == 0 && (x < 0.0 || y < 0.0 || x >= viewport.w || y >= viewport.h) {
         web.user_move(mut p.runtimes[h.ix], base.NO_NODE, q)
         p.close_heap(h)
-        if !c.fbs.is_empty() { fb_pointer_update(mut c, mut p, p.top, base.NO_NODE) }
+        if !c.fbs.is_empty() { fb_pointer_update(mut c, mut p, p.top, base.NO_NODE, base.Point { x: -1.0, y: -1.0 }) }
         return
     }
     match kind {
@@ -119,7 +119,7 @@ priv fn mouse_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { Cd
         if kind is "mousePressed" | "mouseReleased" || (kind == "mouseMoved" && q.buttons != 0) {
             for x in mut c.fbs { x.dirty = true }
         }
-        fb_pointer_update(mut c, mut p, a.doc, a.node)
+        fb_pointer_update(mut c, mut p, a.doc, a.node, at)
     }
 }
 

@@ -10,7 +10,7 @@ use egui::{
     Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 
-use crate::cdp::{BloodClient, EngineEvent, FrameReady, JsDialog};
+use crate::cdp::{BloodClient, CaretRect, EngineEvent, FrameReady, JsDialog};
 use crate::framebuffer::{ShmFramebuffer, DEFAULT_SLOTS, INITIAL_SLOT_BYTES};
 
 const HOME_URL: &str = "https://example.com";
@@ -22,6 +22,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Heme")
+            .with_icon(heme_icon())
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([420.0, 320.0]),
         ..Default::default()
@@ -106,6 +107,8 @@ struct Tab {
     content_h: f32,
     cursor: String,
     hover_url: String,
+    caret: Option<CaretRect>,
+    caret_epoch: Instant,
     frame_times: VecDeque<Instant>,
     fps: f32,
 }
@@ -177,7 +180,7 @@ impl HemeApp {
             clipboard: arboard::Clipboard::new().ok(),
             last_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 780.0)),
             dark_mode,
-            hidpi: false,
+            hidpi: true,
             rss_mb: 0.0,
             rss_checked_at: Instant::now() - std::time::Duration::from_secs(10),
         };
@@ -241,6 +244,8 @@ impl HemeApp {
             content_h: h as f32,
             cursor: "default".into(),
             hover_url: String::new(),
+            caret: None,
+            caret_epoch: Instant::now(),
             frame_times: VecDeque::with_capacity(64),
             fps: 0.0,
         });
@@ -286,6 +291,8 @@ impl HemeApp {
             content_h: h as f32,
             cursor: "default".into(),
             hover_url: String::new(),
+            caret: None,
+            caret_epoch: Instant::now(),
             frame_times: VecDeque::with_capacity(64),
             fps: 0.0,
         });
@@ -441,6 +448,10 @@ impl HemeApp {
         tab.content_h = f.content_height;
         tab.cursor = f.cursor;
         tab.hover_url = f.hover_url;
+        if f.caret.is_some() {
+            tab.caret_epoch = Instant::now();
+        }
+        tab.caret = f.caret;
 
         if let Some(image) = tab
             .shm
@@ -900,6 +911,14 @@ impl eframe::App for HemeApp {
                     );
                     if self.focus_url {
                         resp.request_focus();
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                            let len = self.url_input.chars().count();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(len),
+                            )));
+                            state.store(ui.ctx(), resp.id);
+                        }
                         self.focus_url = false;
                     }
                     self.url_editing = resp.has_focus();
@@ -948,10 +967,19 @@ impl eframe::App for HemeApp {
                     self.client.resize(&tab.session_id, want_w, want_h, dpr);
                 }
 
-                // Reserve the viewport area so egui tracks hover/cursor cleanly.
-                let resp = ui.allocate_rect(viewport_rect, Sense::hover());
-                if resp.hovered() {
-                    ctx.set_cursor_icon(map_cursor(&tab.cursor));
+                // Reserve the viewport area and apply CSS/macOS cursor even while drag-selecting.
+                let _resp = ui.allocate_rect(viewport_rect, Sense::hover());
+                let pointer_in_vp = ctx
+                    .input(|i| i.pointer.latest_pos())
+                    .is_some_and(|p| viewport_rect.contains(p));
+                if pointer_in_vp && self.dialog.is_none() {
+                    let dragging = ctx.input(|i| i.pointer.primary_down());
+                    let icon = if dragging && tab.cursor == "default" {
+                        CursorIcon::Text
+                    } else {
+                        map_cursor(&tab.cursor)
+                    };
+                    ctx.set_cursor_icon(icon);
                 }
 
                 let painter = ui.painter_at(viewport_rect);
@@ -962,6 +990,30 @@ impl eframe::App for HemeApp {
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
+                }
+
+                // Draw blinking caret overlay for focused `<input>` / `<textarea>` (zero CPU repaints).
+                if self.viewport_focused && self.dialog.is_none() {
+                    if let Some(cr) = tab.caret {
+                        let elapsed_ms = tab.caret_epoch.elapsed().as_millis();
+                        let visible = (elapsed_ms / 530) % 2 == 0;
+                        if visible {
+                            let x = viewport_rect.min.x + cr.x;
+                            let y0 = viewport_rect.min.y + cr.y;
+                            let y1 = y0 + cr.h.max(12.0);
+                            let caret_color = if self.dark_mode {
+                                Color32::from_rgb(235, 235, 240)
+                            } else {
+                                Color32::from_rgb(20, 20, 24)
+                            };
+                            painter.line_segment(
+                                [Pos2::new(x, y0), Pos2::new(x, y1)],
+                                Stroke::new(1.5_f32, caret_color),
+                            );
+                        }
+                        let wait_ms = 530 - (elapsed_ms % 530) as u64;
+                        ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms.max(16)));
+                    }
                 }
 
                 // Draw subtle overlay scrollbars (Blood's paint engine draws none).
@@ -1212,6 +1264,55 @@ fn nav_icon_button(ui: &mut egui::Ui, icon: NavIcon, tooltip: &str) -> bool {
         }
     }
     resp.on_hover_text(tooltip).clicked()
+}
+
+fn heme_icon() -> egui::IconData {
+    let size: usize = 128;
+    let mut rgba = vec![0u8; size * size * 4];
+    let half = size as f32 * 0.5;
+    let r_box = size as f32 * 0.44;
+    let corner = size as f32 * 0.11;
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = (x as f32 + 0.5) - half;
+            let py = (y as f32 + 0.5) - half;
+            // Signed distance to macOS-style rounded square.
+            let qx = px.abs() - (r_box - corner);
+            let qy = py.abs() - (r_box - corner);
+            let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+            let alpha = (0.5 - sd).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            // Deep crimson vertical gradient with subtle top highlight.
+            let t = ((py + r_box) / (2.0 * r_box)).clamp(0.0, 1.0);
+            let mut r = 205.0 - 75.0 * t;
+            let mut g = 28.0 - 16.0 * t;
+            let mut b = 42.0 - 14.0 * t;
+
+            // Crisp bold 'H' glyph centered inside the squircle.
+            let in_left = px >= -24.0 && px <= -11.0 && py >= -28.0 && py <= 28.0;
+            let in_right = px >= 11.0 && px <= 24.0 && py >= -28.0 && py <= 28.0;
+            let in_bar = px >= -11.0 && px <= 11.0 && py >= -6.5 && py <= 6.5;
+            if in_left || in_right || in_bar {
+                r = 250.0;
+                g = 246.0;
+                b = 247.0;
+            }
+
+            let i = (y * size + x) * 4;
+            rgba[i] = r.round() as u8;
+            rgba[i + 1] = g.round() as u8;
+            rgba[i + 2] = b.round() as u8;
+            rgba[i + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
 }
 
 fn measure_tree_rss_mb(self_pid: u32, blood_pid: u32) -> f32 {

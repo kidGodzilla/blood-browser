@@ -153,8 +153,12 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     }
     let session = c.fbs[i].session
     let at = p.host.io.now_ms() / 1000.0
+    let caret_json = match web.focused_caret_rect(mut p.host) {
+        .Some(cr) => "{\"x\":${num(cr.x.to_f64())},\"y\":${num(cr.y.to_f64())},\"h\":${num(cr.h.to_f64())}}"
+        .None => "null"
+    }
     if px.len() > c.fbs[i].slot_bytes {
-        c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":${px.len()},\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"timestamp\":${num(at)}}")
+        c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":${px.len()},\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
         return
     }
     let slot = (c.fbs[i].sent % c.fbs[i].slots.to_u64()).to_u32()
@@ -163,18 +167,18 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     c.fbs[i].sent += 1
     c.fbs[i].waiting += 1
     let seq = c.fbs[i].sent
-    c.emit_to(session, "Blood.framebufferReady", "{\"seq\":$seq,\"overflow\":false,\"slot\":$slot,\"offset\":$offset,\"byteLength\":${px.len()},\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"timestamp\":${num(at)}}")
+    c.emit_to(session, "Blood.framebufferReady", "{\"seq\":$seq,\"overflow\":false,\"slot\":$slot,\"offset\":$offset,\"byteLength\":${px.len()},\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
 }
 
-/// Resolve the CSS cursor and link URL under `(doc, node)`.
-priv fn pointer_info(mut p: web.Page, doc: u32, node: base.NodeId) -> (str, str) {
+/// Resolve the CSS cursor and link URL under `(doc, node, pt)`.
+priv fn pointer_info(mut p: web.Page, doc: u32, node: base.NodeId, pt: base.Point) -> (str, str) {
     if node.is_none() || doc >= p.host.documents() { return ("default", "") }
     let back = p.host.at
     p.host.enter(doc)
     defer { p.host.enter(back) }
     if p.host.view.retired { return ("default", "") }
     p.host.ensure_style()
-    let is_text = p.host.doc.at(node).kind is .Text
+    let is_text = p.host.doc.at(node).kind is .Text || (pt.x >= 0.0 && pt.y >= 0.0 && web.hit_is_text(mut p.host, pt.x, pt.y))
     let el = node
     while el.is_some() && !(p.host.doc.at(el).kind is .Element) { el = p.host.doc.at(el).parent }
     let cursor = "auto"
@@ -210,8 +214,8 @@ priv fn pointer_info(mut p: web.Page, doc: u32, node: base.NodeId) -> (str, str)
 }
 
 /// Update hovered cursor/link state and notify attached framebuffer sessions on change.
-priv fn fb_pointer_update(mut c: Cdp, mut p: web.Page, doc: u32, node: base.NodeId) {
-    let (cursor, hover) = pointer_info(mut p, doc, node)
+priv fn fb_pointer_update(mut c: Cdp, mut p: web.Page, doc: u32, node: base.NodeId, pt: base.Point) {
+    let (cursor, hover) = pointer_info(mut p, doc, node, pt)
     if cursor == c.input.cursor && hover == c.input.hover_url { return }
     c.input.cursor = cursor.clone()
     c.input.hover_url = hover.clone()

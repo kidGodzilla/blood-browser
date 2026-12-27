@@ -78,6 +78,7 @@ Caller creates and pre-sizes a regular (non-symlink) file of at least `slots * s
   "contentHeight": 2400,
   "cursor": "pointer",
   "hoverUrl": "https://example.com/about",
+  "caret": { "x": 24, "y": 115.75, "h": 22.5 },
   "timestamp": 1798376940.705
 }
 ```
@@ -111,7 +112,7 @@ Emitted immediately on `Input.dispatchMouseEvent` whenever `cursor` or `hoverUrl
 
 - `src/framebuffer.rs` — `ShmFramebuffer` (`memmap2::Mmap`, 1 MiB-aligned slot growth, cleanup on `Drop`).
 - `src/cdp.rs` — `BloodClient`: picks an ephemeral port, spawns `blood-browser serve --cdp --port <port>`, polls `/json/version` over raw `TcpStream`, runs `heme-cdp` WebSocket thread, wakes `egui::Context::request_repaint()` on every engine event.
-- `src/main.rs` — `HemeApp`: tab strip, vector Back/Forward/Reload buttons (egui's default font lacks Unicode arrow glyphs), URL bar, `1x`/`2x` HiDPI toggle (1x is ~4x fewer CPU pixels to paint than 2x Retina), live process-tree RSS MB readout, GPU viewport blit, overlay scrollbars, hover URL pill, OS cursor mapping, per-frame coalesced mouse/wheel input + keyboard forwarding, clipboard bridge, and JS dialog modal.
+- `src/main.rs` — `HemeApp`: custom crimson `H` dock icon (`heme_icon()`), tab strip, vector Back/Forward/Reload buttons, URL bar with auto-select-all on New Tab / `Cmd+L`, `2x` HiDPI default with `2x`/`1x` toggle, live process-tree RSS MB readout, GPU viewport blit, 530 ms blinking `<input>`/`<textarea>` caret overlay, overlay scrollbars, hover URL pill, OS cursor mapping (including `web.hit_is_text` I-beam over paragraph text + drag-selection), per-frame coalesced mouse/wheel input + keyboard forwarding, clipboard bridge, and JS dialog modal.
 
 ## 5. Known Gaps & Next Steps
 
