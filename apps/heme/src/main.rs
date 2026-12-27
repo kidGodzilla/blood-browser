@@ -3,15 +3,17 @@ mod framebuffer;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
+use eframe::wgpu;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Event, Key, Layout, Modifiers, PointerButton, Pos2,
-    Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+    Rect, Sense, Stroke, TextureId, Vec2,
 };
 
 use crate::cdp::{BloodClient, CaretRect, EngineEvent, FrameReady, JsDialog};
-use crate::framebuffer::{ShmFramebuffer, DEFAULT_SLOTS, INITIAL_SLOT_BYTES};
+use crate::framebuffer::{ShmFramebuffer, DEFAULT_SLOTS};
 
 const HOME_URL: &str = "https://example.com";
 
@@ -19,12 +21,36 @@ fn main() -> eframe::Result<()> {
     let (start_url, bin_override) = parse_args();
     let binary = find_blood_binary(bin_override);
 
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    wgpu_setup.power_preference = wgpu::PowerPreference::LowPower;
+    wgpu_setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        wgpu::DeviceDescriptor {
+            label: Some("heme wgpu device"),
+            required_features: wgpu::Features::default(),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..base_limits
+            },
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        }
+    });
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        ..Default::default()
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Heme")
             .with_icon(heme_icon())
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([420.0, 320.0]),
+        wgpu_options,
         ..Default::default()
     };
 
@@ -89,6 +115,90 @@ fn find_blood_binary(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from("blood-browser")
 }
 
+struct GpuSurface {
+    texture: wgpu::Texture,
+    id: TextureId,
+    width: u32,
+    height: u32,
+}
+
+impl GpuSurface {
+    fn upload(
+        slot: &mut Option<GpuSurface>,
+        rs: &eframe::egui_wgpu::RenderState,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) {
+        let needs_new = match slot {
+            Some(s) => s.width != width || s.height != height,
+            None => true,
+        };
+        if needs_new {
+            let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("heme-viewport"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let id = match slot {
+                Some(existing) => {
+                    rs.renderer
+                        .write()
+                        .update_egui_texture_from_wgpu_texture(
+                            &rs.device,
+                            &view,
+                            wgpu::FilterMode::Linear,
+                            existing.id,
+                        );
+                    existing.id
+                }
+                None => rs.renderer.write().register_native_texture(
+                    &rs.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                ),
+            };
+            *slot = Some(GpuSurface {
+                texture,
+                id,
+                width,
+                height,
+            });
+        }
+        if let Some(s) = slot.as_ref() {
+            rs.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &s.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
 struct Tab {
     id: u64,
     target_id: String,
@@ -96,8 +206,8 @@ struct Tab {
     url: String,
     title: String,
     loading: bool,
-    shm: ShmFramebuffer,
-    texture: Option<TextureHandle>,
+    shm: Option<ShmFramebuffer>,
+    surface: Option<GpuSurface>,
     last_sent_size: (u32, u32, u32), // (w, h, dpr_x100)
     viewport_w: f32,
     viewport_h: f32,
@@ -205,10 +315,59 @@ impl HemeApp {
         self.rss_mb = measure_tree_rss_mb(std::process::id(), self.client.child_pid());
     }
 
+    fn detach_tab_shm(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            if !tab.session_id.is_empty() && tab.shm.is_some() {
+                self.client.detach_framebuffer(&tab.session_id);
+            }
+            tab.shm = None;
+        }
+    }
+
+    fn ensure_active_shm(&mut self, ctx: &egui::Context) {
+        let dpr = self.effective_dpr(ctx.pixels_per_point());
+        let w = (self.last_viewport_rect.width().round() as u32).max(320);
+        let h = (self.last_viewport_rect.height().round() as u32).max(240);
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.shm.is_some() || tab.session_id.is_empty() {
+            return;
+        }
+        match ShmFramebuffer::for_viewport(tab.id, DEFAULT_SLOTS, w, h, dpr) {
+            Ok(shm) => {
+                self.client.reattach_framebuffer(
+                    &tab.session_id,
+                    &shm.path_str(),
+                    shm.slot_bytes(),
+                    shm.slots(),
+                );
+                tab.shm = Some(shm);
+            }
+            Err(e) => self.banner_error = Some(e),
+        }
+    }
+
+    fn switch_active_tab(&mut self, new_idx: usize, ctx: &egui::Context) {
+        if new_idx >= self.tabs.len() || new_idx == self.active {
+            return;
+        }
+        let old = self.active;
+        self.detach_tab_shm(old);
+        self.active = new_idx;
+        self.url_input = self.tabs[new_idx].url.clone();
+        self.url_editing = false;
+        self.ensure_active_shm(ctx);
+    }
+
     fn open_new_tab(&mut self, url: String, w: u32, h: u32, dpr: f32) {
+        if !self.tabs.is_empty() {
+            let old = self.active;
+            self.detach_tab_shm(old);
+        }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let shm = match ShmFramebuffer::new(id, DEFAULT_SLOTS, INITIAL_SLOT_BYTES) {
+        let shm = match ShmFramebuffer::for_viewport(id, DEFAULT_SLOTS, w, h, dpr) {
             Ok(s) => s,
             Err(e) => {
                 self.banner_error = Some(e);
@@ -233,8 +392,8 @@ impl HemeApp {
             url: url.clone(),
             title: String::new(),
             loading: true,
-            shm,
-            texture: None,
+            shm: Some(shm),
+            surface: None,
             last_sent_size: (w, h, (dpr * 100.0).round() as u32),
             viewport_w: w as f32,
             viewport_h: h as f32,
@@ -255,11 +414,15 @@ impl HemeApp {
     }
 
     fn attach_popup_tab(&mut self, target_id: String, url: String, title: String, dpr: f32) {
+        if !self.tabs.is_empty() {
+            let old = self.active;
+            self.detach_tab_shm(old);
+        }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let w = (self.last_viewport_rect.width().round() as u32).max(320);
         let h = (self.last_viewport_rect.height().round() as u32).max(240);
-        let Ok(shm) = ShmFramebuffer::new(id, DEFAULT_SLOTS, INITIAL_SLOT_BYTES) else {
+        let Ok(shm) = ShmFramebuffer::for_viewport(id, DEFAULT_SLOTS, w, h, dpr) else {
             return;
         };
         self.client.attach_existing_target(
@@ -280,8 +443,8 @@ impl HemeApp {
             url: url.clone(),
             title,
             loading: true,
-            shm,
-            texture: None,
+            shm: Some(shm),
+            surface: None,
             last_sent_size: (w, h, (dpr * 100.0).round() as u32),
             viewport_w: w as f32,
             viewport_h: h as f32,
@@ -300,11 +463,19 @@ impl HemeApp {
         self.url_input = url;
     }
 
-    fn close_tab(&mut self, index: usize, ctx: &egui::Context) {
+    fn close_tab(
+        &mut self,
+        index: usize,
+        ctx: &egui::Context,
+        rs: Option<&eframe::egui_wgpu::RenderState>,
+    ) {
         if index >= self.tabs.len() {
             return;
         }
         let tab = self.tabs.remove(index);
+        if let (Some(surf), Some(rs)) = (tab.surface, rs) {
+            rs.renderer.write().free_texture(&surf.id);
+        }
         if !tab.target_id.is_empty() {
             self.client.close_tab(tab.session_id, tab.target_id);
         }
@@ -318,10 +489,15 @@ impl HemeApp {
         if !self.url_editing {
             self.url_input = self.tabs[self.active].url.clone();
         }
+        self.ensure_active_shm(ctx);
     }
 
-    fn process_engine_events(&mut self, ctx: &egui::Context) {
-        let dpr = ctx.pixels_per_point();
+    fn process_engine_events(
+        &mut self,
+        ctx: &egui::Context,
+        rs: Option<&eframe::egui_wgpu::RenderState>,
+    ) {
+        let dpr = self.effective_dpr(ctx.pixels_per_point());
         for ev in self.client.drain_events() {
             match ev {
                 EngineEvent::TabAttached {
@@ -329,9 +505,19 @@ impl HemeApp {
                     target_id,
                     session_id,
                 } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some((idx, tab)) = self
+                        .tabs
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, t)| t.id == tab_id)
+                    {
                         tab.target_id = target_id;
-                        tab.session_id = session_id;
+                        tab.session_id = session_id.clone();
+                        // If the user switched away before attach finished, release shm immediately.
+                        if idx != self.active {
+                            self.client.detach_framebuffer(&session_id);
+                            tab.shm = None;
+                        }
                     }
                 }
                 EngineEvent::TargetInfo {
@@ -378,7 +564,7 @@ impl HemeApp {
                     }
                 }
                 EngineEvent::FrameReady(f) => {
-                    self.handle_frame_ready(ctx, f);
+                    self.handle_frame_ready(rs, f);
                 }
                 EngineEvent::PointerState {
                     session_id,
@@ -408,11 +594,17 @@ impl HemeApp {
                 }
                 EngineEvent::TargetClosed { target_id } => {
                     if let Some(idx) = self.tabs.iter().position(|t| t.target_id == target_id) {
-                        self.tabs.remove(idx);
+                        let removed = self.tabs.remove(idx);
+                        if let (Some(surf), Some(rs)) = (removed.surface, rs) {
+                            rs.renderer.write().free_texture(&surf.id);
+                        }
                         if self.tabs.is_empty() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        } else if self.active >= self.tabs.len() {
-                            self.active = self.tabs.len() - 1;
+                        } else {
+                            if self.active >= self.tabs.len() {
+                                self.active = self.tabs.len() - 1;
+                            }
+                            self.ensure_active_shm(ctx);
                         }
                     }
                 }
@@ -423,20 +615,29 @@ impl HemeApp {
         }
     }
 
-    fn handle_frame_ready(&mut self, ctx: &egui::Context, f: FrameReady) {
+    fn handle_frame_ready(
+        &mut self,
+        rs: Option<&eframe::egui_wgpu::RenderState>,
+        f: FrameReady,
+    ) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.session_id == f.session_id) else {
             return;
         };
+        let Some(shm) = tab.shm.as_mut() else {
+            // Stale frame arriving after tab was backgrounded/detached.
+            self.client.ack_framebuffer(&tab.session_id, f.seq);
+            return;
+        };
         if f.overflow {
-            if let Err(e) = tab.shm.grow(f.required_bytes) {
+            if let Err(e) = shm.grow(f.required_bytes) {
                 self.banner_error = Some(e);
                 return;
             }
             self.client.reattach_framebuffer(
                 &tab.session_id,
-                &tab.shm.path_str(),
-                tab.shm.slot_bytes(),
-                tab.shm.slots(),
+                &shm.path_str(),
+                shm.slot_bytes(),
+                shm.slots(),
             );
             return;
         }
@@ -453,20 +654,17 @@ impl HemeApp {
         }
         tab.caret = f.caret;
 
-        if let Some(image) = tab
-            .shm
-            .read_color_image(f.offset, f.byte_length, f.width, f.height)
-        {
-            match &mut tab.texture {
-                Some(tex) => tex.set(image, TextureOptions::LINEAR),
-                None => {
-                    tab.texture = Some(ctx.load_texture(
-                        format!("heme-tab-{}", tab.id),
-                        image,
-                        TextureOptions::LINEAR,
-                    ));
-                }
-            }
+        if let (Some(rs), Some(bytes)) = (
+            rs,
+            shm.frame_slice(f.offset, f.byte_length, f.width, f.height),
+        ) {
+            GpuSurface::upload(
+                &mut tab.surface,
+                rs,
+                f.width as u32,
+                f.height as u32,
+                bytes,
+            );
             let now = Instant::now();
             tab.frame_times.push_back(now);
             while let Some(&front) = tab.frame_times.front() {
@@ -481,7 +679,11 @@ impl HemeApp {
         self.client.ack_framebuffer(&tab.session_id, f.seq);
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+    fn handle_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        rs: Option<&eframe::egui_wgpu::RenderState>,
+    ) {
         let dpr = self.effective_dpr(ctx.pixels_per_point());
         let w = (self.last_viewport_rect.width().round() as u32).max(320);
         let h = (self.last_viewport_rect.height().round() as u32).max(240);
@@ -528,7 +730,7 @@ impl HemeApp {
             self.focus_url = true;
         }
         if close_active {
-            self.close_tab(self.active, ctx);
+            self.close_tab(self.active, ctx, rs);
             return;
         }
         if let Some(tab) = self.tabs.get(self.active) {
@@ -772,13 +974,14 @@ impl HemeApp {
 }
 
 impl eframe::App for HemeApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.process_engine_events(ctx);
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let rs = frame.wgpu_render_state();
+        self.process_engine_events(ctx, rs);
         self.refresh_rss();
         if self.tabs.is_empty() {
             return;
         }
-        self.handle_shortcuts(ctx);
+        self.handle_shortcuts(ctx, rs);
         if self.tabs.is_empty() {
             return;
         }
@@ -864,12 +1067,10 @@ impl eframe::App for HemeApp {
                 });
 
                 if let Some(i) = switch_to {
-                    self.active = i;
-                    self.url_input = self.tabs[i].url.clone();
-                    self.url_editing = false;
+                    self.switch_active_tab(i, ctx);
                 }
                 if let Some(i) = close_idx {
-                    self.close_tab(i, ctx);
+                    self.close_tab(i, ctx, rs);
                     if self.tabs.is_empty() {
                         return;
                     }
@@ -983,9 +1184,9 @@ impl eframe::App for HemeApp {
                 }
 
                 let painter = ui.painter_at(viewport_rect);
-                if let Some(tex) = &tab.texture {
+                if let Some(surf) = &tab.surface {
                     painter.image(
-                        tex.id(),
+                        surf.id,
                         viewport_rect,
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,

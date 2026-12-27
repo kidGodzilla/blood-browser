@@ -1,12 +1,11 @@
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use egui::ColorImage;
 use memmap2::Mmap;
 
-pub const DEFAULT_SLOTS: u32 = 2;
-/// 16 MiB per slot initially (fits up to ~2048x2048 RGBA8); grows automatically on overflow.
-pub const INITIAL_SLOT_BYTES: usize = 16 * 1024 * 1024;
+/// Triple buffering (`slots = 3`, `maxFramesInFlight = 2`) lets Blood rasterize frame N+1
+/// into slot B while Metal displays slot A with zero tearing or lockstep round-trip stalls.
+pub const DEFAULT_SLOTS: u32 = 3;
 
 pub struct ShmFramebuffer {
     path: PathBuf,
@@ -16,6 +15,19 @@ pub struct ShmFramebuffer {
 }
 
 impl ShmFramebuffer {
+    pub fn for_viewport(
+        tab_id: u64,
+        slots: u32,
+        width: u32,
+        height: u32,
+        dpr: f32,
+    ) -> Result<Self, String> {
+        let pw = ((width.max(1) as f32) * dpr.max(1.0)).ceil() as usize;
+        let ph = ((height.max(1) as f32) * dpr.max(1.0)).ceil() as usize;
+        let needed = pw.saturating_mul(ph).saturating_mul(4);
+        Self::new(tab_id, slots, needed)
+    }
+
     pub fn new(tab_id: u64, slots: u32, slot_bytes: usize) -> Result<Self, String> {
         let slots = slots.clamp(2, 4);
         let slot_bytes = align_slot(slot_bytes);
@@ -43,7 +55,7 @@ impl ShmFramebuffer {
     }
 
     pub fn grow(&mut self, required_bytes: usize) -> Result<(), String> {
-        let next = align_slot(required_bytes.max(self.slot_bytes * 2));
+        let next = align_slot(required_bytes.max(self.slot_bytes + 4 * 1024 * 1024));
         let total = self.slots as usize * next;
         let mmap = create_and_map(&self.path, total)?;
         self.slot_bytes = next;
@@ -51,13 +63,15 @@ impl ShmFramebuffer {
         Ok(())
     }
 
-    pub fn read_color_image(
+    /// Borrow the exact premultiplied RGBA8 bytes for direct `wgpu::Queue::write_texture`
+    /// upload with zero intermediate heap allocation or CPU copy.
+    pub fn frame_slice(
         &self,
         offset: usize,
         byte_len: usize,
         width: usize,
         height: usize,
-    ) -> Option<ColorImage> {
+    ) -> Option<&[u8]> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -69,8 +83,7 @@ impl ShmFramebuffer {
         if end > self.mmap.len() {
             return None;
         }
-        let slice = &self.mmap[offset..end];
-        Some(ColorImage::from_rgba_premultiplied([width, height], slice))
+        Some(&self.mmap[offset..end])
     }
 }
 
@@ -81,11 +94,11 @@ impl Drop for ShmFramebuffer {
 }
 
 fn align_slot(bytes: usize) -> usize {
-    let min = 256 * 1024;
+    let min = 512 * 1024;
     let b = bytes.max(min);
-    // Round up to 1 MiB boundaries so resizing doesn't churn on every pixel drag.
-    let mb = 1024 * 1024;
-    b.div_ceil(mb) * mb
+    // Round up to 512 KiB boundaries to minimize slack while avoiding per-pixel resize churn.
+    let step = 512 * 1024;
+    b.div_ceil(step) * step
 }
 
 fn create_and_map(path: &Path, total_bytes: usize) -> Result<Mmap, String> {

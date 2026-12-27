@@ -76,6 +76,7 @@ priv fn fb_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: st
         }
         "Blood.detachFramebuffer" => {
             fb_detach_session(mut c, session)
+            if c.fbs.is_empty() { p.host.paint_cache.spare_px = [] }
             "{}"
         }
         "Blood.framebufferAck" => {
@@ -116,12 +117,18 @@ priv fn fb_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Rep
         }
         fb_one(mut c, mut p, i, marks, changed)
         let after = std.perf.now_ns()
-        next = std.num.min(next, after + (if c.fbs[i].waiting < c.fbs[i].most { gap } else { FB_LOOK }))
+        if c.fbs[i].waiting < c.fbs[i].most {
+            next = std.num.min(next, std.num.max(after, c.fbs[i].at + gap))
+        } else {
+            next = std.num.min(next, after + FB_LOOK)
+        }
     }
     next
 }
 
 priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) needs { std.tasks.Tasks, Replies } {
+    // Stamp cadence at paint START so paint duration isn't added on top of `gap`.
+    let started = std.perf.now_ns()
     p.host.enter(p.top)
     p.host.ensure_layout()
     let (size, zoom) = p.host.shown_size()
@@ -140,13 +147,16 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     let page_sz = p.host.view.tree.page
     let content_w = std.f32.max(page_sz.w, size.w)
     let content_h = std.f32.max(page_sz.h, size.h)
-    c.fbs[i].at = std.perf.now_ns()
+    c.fbs[i].at = started
     c.fbs[i].marks = marks
     c.fbs[i].dirty = false
     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
     if !changed {
         let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
-        if c.fbs[i].sent > 0 && hash == c.fbs[i].hash { return }
+        if c.fbs[i].sent > 0 && hash == c.fbs[i].hash {
+            p.host.paint_cache.spare_px = move px
+            return
+        }
         c.fbs[i].hash = hash
     } else {
         c.fbs[i].hash = 0
@@ -158,16 +168,21 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
         .None => "null"
     }
     if px.len() > c.fbs[i].slot_bytes {
-        c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":${px.len()},\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
+        let req = px.len()
+        p.host.paint_cache.spare_px = move px
+        c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":$req,\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
         return
     }
     let slot = (c.fbs[i].sent % c.fbs[i].slots.to_u64()).to_u32()
     let offset = slot.to_u64() * c.fbs[i].slot_bytes
-    if !Replies.fb_write(c.fbs[i].fd, offset, px) { return }
+    let byte_len = px.len()
+    let wrote = Replies.fb_write(c.fbs[i].fd, offset, px)
+    p.host.paint_cache.spare_px = move px
+    if !wrote { return }
     c.fbs[i].sent += 1
     c.fbs[i].waiting += 1
     let seq = c.fbs[i].sent
-    c.emit_to(session, "Blood.framebufferReady", "{\"seq\":$seq,\"overflow\":false,\"slot\":$slot,\"offset\":$offset,\"byteLength\":${px.len()},\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
+    c.emit_to(session, "Blood.framebufferReady", "{\"seq\":$seq,\"overflow\":false,\"slot\":$slot,\"offset\":$offset,\"byteLength\":$byte_len,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
 }
 
 /// Resolve the CSS cursor and link URL under `(doc, node, pt)`.

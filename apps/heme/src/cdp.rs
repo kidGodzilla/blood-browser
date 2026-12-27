@@ -177,10 +177,10 @@ impl BloodClient {
     ) -> Result<Self, String> {
         let port = pick_free_port()?;
         let mut cmd = Command::new(&binary);
-        cmd.arg("serve")
-            .arg("--cdp")
-            .arg("--port")
-            .arg(port.to_string());
+        cmd.arg("--remote-debugging-port")
+            .arg(port.to_string())
+            .arg("--no-startup-window")
+            .arg("--process-per-page");
         if let Some(dir) = user_data_dir {
             cmd.arg("--user-data-dir").arg(dir);
         }
@@ -332,9 +332,13 @@ impl BloodClient {
                 "path": path,
                 "slotBytes": slot_bytes,
                 "slots": slots,
-                "minIntervalMs": 16,
+                "minIntervalMs": 8,
             }),
         );
+    }
+
+    pub fn detach_framebuffer(&self, session_id: &str) {
+        self.send_session(session_id, "Blood.detachFramebuffer", json!({}));
     }
 
     pub fn ack_framebuffer(&self, session_id: &str, seq: u64) {
@@ -707,7 +711,7 @@ fn cdp_loop(
                                                 "path": shm_path,
                                                 "slotBytes": slot_bytes,
                                                 "slots": slots,
-                                                "minIntervalMs": 16,
+                                                "minIntervalMs": 8,
                                             }),
                                             ReplyTag::Ignore,
                                         );

@@ -114,17 +114,33 @@ Emitted immediately on `Input.dispatchMouseEvent` whenever `cursor` or `hoverUrl
 - `src/cdp.rs` — `BloodClient`: picks an ephemeral port, spawns `blood-browser serve --cdp --port <port>`, polls `/json/version` over raw `TcpStream`, runs `heme-cdp` WebSocket thread, wakes `egui::Context::request_repaint()` on every engine event.
 - `src/main.rs` — `HemeApp`: custom crimson `H` dock icon (`heme_icon()`), tab strip, vector Back/Forward/Reload buttons, URL bar with auto-select-all on New Tab / `Cmd+L`, `2x` HiDPI default with `2x`/`1x` toggle, live process-tree RSS MB readout, GPU viewport blit, 530 ms blinking `<input>`/`<textarea>` caret overlay, overlay scrollbars, hover URL pill, OS cursor mapping (including `web.hit_is_text` I-beam over paragraph text + drag-selection), per-frame coalesced mouse/wheel input + keyboard forwarding, clipboard bridge, and JS dialog modal.
 
-## 5. Known Gaps & Next Steps
+## 5. Benchmarks & Memory Profile (Apple Silicon macOS)
+
+Measured on a dense 150-card page with borders and `box-shadow`:
+
+| Mode | Initial Shim | After `Scene` Cache + `spare_px` Reuse + Start-of-Paint Pacing |
+| --- | ---: | ---: |
+| `1x` (`1280×800`, 4.1 MB/frame) | 5.9 ms (170 fps) | **2.6 ms (384 fps)** |
+| `2x` (`2560×1600`, 16.4 MB/frame) | 19.1 ms (52 fps) | **9.3 ms (108 fps)** |
+
+Process-tree RSS on `https://example.com` at `2x` Retina (`1280×860`):
+- `heme`: ~141 MB (~20 MB Rust heap + ~49 MB Metal/IOSurface swapchain & texture + ~48 MB 3-slot 2× shm)
+- `blood-browser` front: ~5.6 MB (launched with `--no-startup-window --process-per-page` so zero idle spare worker)
+- `blood-browser` page worker: ~128 MB (~32 MB engine/DOM + ~80 MB loaded macOS system fonts + ~16 MB reusable 2× pixel buffer)
+- Background tabs detach their framebuffer (`Blood.detachFramebuffer`), freeing their shm `Mmap` + Blood's `spare_px` and dropping background paint CPU to 0%.
+
+## 6. Known Gaps & Next Steps
 
 ### High-Value GUI / Protocol Improvements (No Engine Rewrite Needed)
 - **Trackpad / wheel feel:** Tune `MouseWheel` delta scaling & momentum vs `Page` scroll speed; add pinch-to-zoom once engine supports `pageScaleFactor != 1`.
 - **Right-click context menu:** Query hovered link/image/selection via CDP or `Blood.pointerState` to show Copy, Open Link in New Tab, Back/Forward/Reload, Inspect.
 - **Native `<select>` & file chooser wiring:** Hook `Page.fileChooserOpened` to native file dialog (`rfd` crate) and downloads to `Browser.setDownloadBehavior`.
 - **Pipe transport:** Switch `BloodClient` from localhost WebSocket to `--remote-debugging-pipe` (fd 3/4) to avoid opening any local TCP port.
-- **Direct `wgpu` texture upload:** Upload `mmap` slice directly via `wgpu::Queue::write_texture` to eliminate the extra `ColorImage` CPU copy per frame on Retina displays.
 - **DevTools / console drawer:** Hook `Runtime.consoleAPICalled` + `Runtime.evaluate` into a toggleable bottom panel in Heme.
 
-### Engine-Level Limitations (in Blood Browser)
-- **CPU full-viewport paint:** `pkg/paint` has no GPU compositor, tile cache, or dirty-rect invalidation yet — heavy Retina pages/animations will eventually bottleneck on CPU paint time rather than shared-memory transport.
-- **IME & caret:** Needs `NSTextInputClient`/composition event forwarding and a blinking caret in `pkg/paint` for full international text editing.
+### Engine-Level Speed & Memory Opportunities (in Blood Browser)
+- **Parallel horizontal-strip rasterization:** Split large viewports into 4–8 strips painted concurrently via `std.tasks.Tasks` for heavy sites.
+- **Scroll-blit + dirty-strip repaint:** Shift overlapping rows on pure `scroll_y` changes and rasterize only the newly exposed strip.
+- **Shared/mmap'd system fonts (`FontDb`):** Currently each page worker reads ~80 MB of macOS system font files into heap on first layout/paint; `mmap`-sharing font files read-only across page workers would cut per-tab RSS from ~128 MB down to ~35–45 MB.
+- **IME & caret:** Needs `NSTextInputClient`/composition event forwarding for full international text editing (single-line `<input>` and `<textarea>` blinking caret overlay is already wired).
 - **No audio/video playback, WebRTC, or site-per-process iframe isolation** (see `docs/SUPPORT.md`).
