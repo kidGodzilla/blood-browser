@@ -1,0 +1,393 @@
+/// `Blood.attachFramebuffer`: raw premultiplied RGBA8 frames written directly into a
+/// caller-owned shared-memory file for low-latency native GUI shells.
+namespace app
+
+priv struct Framebuffer {
+    session: u32
+    fd: i32 = -1
+    slot_bytes: u64 = 0
+    slots: u32 = 2
+    /// Minimum nanoseconds between frames (`16_000_000` ~= 60 fps).
+    gap: u64 = 16_000_000
+    /// Optional downscale cap in physical pixels, 0 for native viewport * DPR.
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// In-flight frame sequence numbers awaiting `Blood.framebufferAck`, and backpressure cap.
+    in_flight: Vec<u64> = []
+    most: u64 = 1
+    emitted: u64 = 0
+    sent: u64 = 0
+    acked: u64 = 0
+    /// Last rendered document state, pixel hash (for canvas-only polls), last caret, last paint time, and next allowed paint time.
+    marks: u64 = 0
+    hash: u64 = 0
+    last_caret: Option<base.Rect> = .None
+    at: u64 = 0
+    next_at: u64 = 0
+    dirty: bool = true
+}
+
+priv const FB_MIN_SLOT: u64 = 4096
+priv const FB_MAX_SLOT: u64 = 268_435_456
+priv const FB_LOOK: u64 = 250_000_000
+
+/// Remove any front-owned framebuffer backing files belonging to session `s`.
+priv fn front_release_fb(mut f: Front, s: u32) needs { std.sys.Fs } {
+    if s >= f.sessions.len() { return }
+    if f.sessions[s].fb_path != "" {
+        let _ = try std.sys.Fs.remove(f.sessions[s].fb_path)
+        f.sessions[s].fb_path = ""
+    }
+    let pending = std.mem.take(mut f.sessions[s].fb_pending)
+    for item in pending {
+        if item.1 != "" { let _ = try std.sys.Fs.remove(item.1) }
+    }
+}
+
+/// Allocate a browser-managed exclusive `0600` shm backing file in the front process
+/// and rewrite `Blood.attachFramebuffer` with that trusted path for the page worker.
+priv fn front_attach_fb(mut f: Front, peer: u64, s: u32, id: i64, sid: str, params: std.json.Value) -> str
+    needs { std.sys.Host } fails { CdpError } {
+    let local = f.peers[peer].pipe || (f.cfg.host is "127.0.0.1" | "::1" | "localhost")
+    if !local { fail cdp_fail("Blood.attachFramebuffer requires a local loopback or pipe connection") }
+    if j_has(params, "path") { fail cdp_params("path is browser-managed and must not be supplied") }
+    let slot_bytes = j_num(params, "slotBytes", 0.0).to_u64()
+    if slot_bytes < FB_MIN_SLOT || slot_bytes > FB_MAX_SLOT {
+        fail cdp_params("slotBytes must be between $FB_MIN_SLOT and $FB_MAX_SLOT")
+    }
+    let slots = std.f64.clamp(j_num(params, "slots", 2.0), 2.0, 4.0).to_u32()
+    let min_ms = std.f64.clamp(j_num(params, "minIntervalMs", 16.0), 1.0, 1000.0).to_u64()
+    let default_most = std.num.max(1u64, (slots - 1).to_u64())
+    let most = std.f64.clamp(j_num(params, "maxFramesInFlight", default_most.to_f64()), 1.0, slots.to_f64()).to_u64()
+    let max_w = j_num(params, "maxWidth", 0.0)
+    let max_h = j_num(params, "maxHeight", 0.0)
+    if !max_w.is_finite() || max_w < 0.0 || !max_h.is_finite() || max_h < 0.0 {
+        fail cdp_params("maxWidth and maxHeight must be non-negative finite numbers")
+    }
+    let total = slot_bytes * slots.to_u64()
+    if f.fb_dir == "" {
+        let base = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+        let dir = std.path.join(base, "blood-fb-${hex_id()}")
+        std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail cdp_fail("Unable to create framebuffer directory") }
+        f.fb_dir = dir
+    }
+    let path = std.path.join(f.fb_dir, "fb-${hex_id()}.rgba")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) catch {
+        _ => fail cdp_fail("Unable to create framebuffer backing file")
+    }
+    let sized = (try std.sys.Fs.truncate(fd, total)).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !sized || !closed {
+        let _ = try std.sys.Fs.remove(path)
+        fail cdp_fail("Unable to size framebuffer backing file")
+    }
+    // Defer unlinking any previous backing file until the worker replies so
+    // pipelined attaches open in order without racing ahead of the worker.
+    f.sessions[s].fb_pending.push((id, path.clone()))
+    "{\"id\":$id,\"method\":\"Blood.attachFramebuffer\"${sid_member(sid)},\"params\":{\"path\":${q(path)},\"slotBytes\":$slot_bytes,\"slots\":$slots,\"minIntervalMs\":$min_ms,\"maxFramesInFlight\":$most,\"maxWidth\":${num(max_w)},\"maxHeight\":${num(max_h)}}}"
+}
+
+priv fn fb_detach_session(mut c: Cdp, session: u32) needs { Replies } {
+    for i in 0..c.fbs.len() {
+        if c.fbs[i].session == session && c.fbs[i].fd >= 0 {
+            Replies.fb_close(c.fbs[i].fd)
+            c.fbs[i].fd = -1
+        }
+    }
+    c.fbs.retain { x => x.session != session }
+}
+
+priv fn fb_close_all(mut c: Cdp) needs { Replies } {
+    for i in 0..c.fbs.len() {
+        if c.fbs[i].fd >= 0 {
+            Replies.fb_close(c.fbs[i].fd)
+            c.fbs[i].fd = -1
+        }
+    }
+    c.fbs.clear()
+}
+
+priv fn fb_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> str needs { Replies } fails { CdpError } {
+    let _ = p
+    match method {
+        "Blood.attachFramebuffer" => {
+            let path = j_str(v, "path")
+            if path.is_empty() { fail cdp_params("path is required") }
+            let slot_bytes = j_num(v, "slotBytes", 0.0).to_u64()
+            if slot_bytes < FB_MIN_SLOT || slot_bytes > FB_MAX_SLOT {
+                fail cdp_params("slotBytes must be between $FB_MIN_SLOT and $FB_MAX_SLOT")
+            }
+            let slots = std.f64.clamp(j_num(v, "slots", 2.0), 2.0, 4.0).to_u32()
+            let min_ms = std.f64.clamp(j_num(v, "minIntervalMs", 16.0), 1.0, 1000.0).to_u64()
+            let default_most = std.num.max(1u64, (slots - 1).to_u64())
+            let most = std.f64.clamp(j_num(v, "maxFramesInFlight", default_most.to_f64()), 1.0, slots.to_f64()).to_u64()
+            let max_w = j_num(v, "maxWidth", 0.0)
+            let max_h = j_num(v, "maxHeight", 0.0)
+            if !max_w.is_finite() || max_w < 0.0 || !max_h.is_finite() || max_h < 0.0 {
+                fail cdp_params("maxWidth and maxHeight must be non-negative finite numbers")
+            }
+            let total = slot_bytes * slots.to_u64()
+            if !c.fbs.any({ x => x.session == session }) && c.fbs.len() >= 16 { fail cdp_fail("Too many framebuffers") }
+            let fd = Replies.fb_open(path, total)
+            if fd < 0 { fail cdp_fail("Unable to open framebuffer file (must exist, not be a symlink, and be at least $total bytes)") }
+            fb_detach_session(mut c, session)
+            let base_seq = c.fb_seq
+            c.fbs.push(Framebuffer {
+                session, fd, slot_bytes, slots
+                gap: min_ms * 1_000_000
+                width: max_w, height: max_h
+                most, sent: base_seq, acked: base_seq
+            })
+            "{\"ok\":true,\"path\":${q(path)},\"slots\":$slots,\"slotBytes\":$slot_bytes,\"minIntervalMs\":$min_ms,\"maxFramesInFlight\":$most}"
+        }
+        "Blood.detachFramebuffer" => {
+            fb_detach_session(mut c, session)
+            if c.fbs.is_empty() { p.host.paint_cache.spare_px = [] }
+            "{}"
+        }
+        "Blood.framebufferAck" => {
+            let raw = j_num(v, "seq", 0.0)
+            if raw.is_finite() && raw >= 1.0 {
+                let seq = raw.to_u64()
+                for x in mut c.fbs {
+                    if x.session != session { continue }
+                    if seq > x.acked && seq <= x.sent {
+                        x.acked = seq
+                        x.in_flight.retain { s => s > seq }
+                    }
+                }
+            }
+            "{}"
+        }
+        _ => fail unknown(method)
+    }
+}
+
+priv fn fb_refresh_pointer(mut c: Cdp, mut p: web.Page, size: base.Size) {
+    if !c.input.pointer_in { return }
+    if c.input.x >= 0.0 && c.input.y >= 0.0 && c.input.x < size.w && c.input.y < size.h {
+        let (pa, pat) = hit_at(mut p, c.input.x, c.input.y)
+        fb_pointer_update(mut c, mut p, pa.doc, pa.node, pat)
+    } else {
+        c.input.pointer_in = false
+        fb_pointer_update(mut c, mut p, p.top, base.NO_NODE, base.Point { x: -1.0, y: -1.0 })
+    }
+}
+
+/// Paint any attached framebuffers that are due. Returns the next wake timestamp or `std.u64.MAX`.
+priv fn fb_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Replies } {
+    if c.fbs.is_empty() { return std.u64.MAX }
+    let now = std.perf.now_ns()
+    let next = std.u64.MAX
+    if !c.frames[0].seen.commit {
+        for x in c.fbs { next = std.num.min(next, now + x.gap) }
+        return next
+    }
+    let marks = page_marks(mut p)
+    if c.input.pointer_in && c.input.pointer_marks != marks {
+        c.input.pointer_marks = marks
+        p.host.enter(p.top)
+        p.host.ensure_layout()
+        let (psz, _) = p.host.shown_size()
+        fb_refresh_pointer(mut c, mut p, psz)
+    }
+    for i in 0..c.fbs.len() {
+        if c.fbs[i].in_flight.len() >= c.fbs[i].most { continue }
+        let due = c.fbs[i].next_at
+        if now < due {
+            next = std.num.min(next, due)
+            continue
+        }
+        let changed = c.fbs[i].dirty || c.fbs[i].emitted == 0 || c.fbs[i].marks != marks
+        if !changed {
+            let look_due = std.num.max(due, c.fbs[i].at + FB_LOOK)
+            if now < look_due {
+                next = std.num.min(next, look_due)
+                continue
+            }
+        }
+        fb_one(mut c, mut p, i, marks, changed)
+        let after = std.perf.now_ns()
+        if c.fbs[i].in_flight.len() < c.fbs[i].most {
+            next = std.num.min(next, std.num.max(after, c.fbs[i].next_at))
+        } else {
+            next = std.num.min(next, after + FB_LOOK)
+        }
+    }
+    next
+}
+
+priv fn fb_schedule_next(mut fb: Framebuffer, loading: bool, user_dirty: bool, started: u64, ended: u64) {
+    let _ = user_dirty
+    fb.at = ended
+    // Keep full `started + gap` cadence for fast frames; on slow heavy-site paints,
+    // yield just enough (2 ms after load, 16 ms while loading) so JS/input/network
+    // always get a turn without tanking FPS.
+    let min_yield: u64 = if loading { 16_000_000u64 } else { 2_000_000u64 }
+    fb.next_at = std.num.max(started + fb.gap, ended + min_yield)
+}
+
+priv fn caret_eq(a: Option<base.Rect>, b: Option<base.Rect>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(x) => b is .Some(y) && x.x == y.x && x.y == y.y && x.h == y.h
+    }
+}
+
+/// Viewport-relative caret rectangle in the top document, descending into focused frames.
+priv fn fb_focused_caret(mut p: web.Page) -> Option<base.Rect> {
+    let back = p.host.at
+    defer { p.host.enter(back) }
+    let doc = key_doc(mut p)
+    p.host.enter(doc)
+    let cr = web.focused_caret_rect(mut p.host)?
+    if doc == p.top { return .Some(cr) }
+    let fsz = p.host.inner_size()
+    if cr.x < -1.0 || cr.x > fsz.w + 1.0 || cr.y + cr.h < 0.0 || cr.y > fsz.h { return .None }
+    let m = doc_matrix(mut p, doc)
+    let a = m.apply(cr.x, cr.y)
+    let b = m.apply(cr.x, cr.y + cr.h)
+    let h = std.f32.max(1.0, std.f32.abs(b.y - a.y))
+    let y = std.f32.min(a.y, b.y)
+    .Some(base.Rect { x: a.x, y, w: cr.w, h })
+}
+
+priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) needs { std.tasks.Tasks, Replies } {
+    let started = std.perf.now_ns()
+    let user_dirty = c.fbs[i].dirty
+    let loading = c.frames[0].loading
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+    let was = p.host.o.scale
+    let eff_scale = if was > 0.0 { was } else { 1.0 }
+    let fit = zoom.to_f64()
+    if c.fbs[i].width > 0.0 { fit = std.f64.min(fit, c.fbs[i].width / (size.w * eff_scale).to_f64()) }
+    if c.fbs[i].height > 0.0 { fit = std.f64.min(fit, c.fbs[i].height / (size.h * eff_scale).to_f64()) }
+    if !fit.is_finite() || fit <= 0.0 { return }
+    let dpr = eff_scale * fit.to_f32()
+    // `paint.render_jobs` replaces scales <= 0.01 (or >= 100) with 1.0; render at a
+    // supported scale and box-downsample when a tiny `maxWidth`/`maxHeight` cap demands less.
+    let tiny = dpr <= 0.01
+    let paint_scale = if tiny { std.f32.min(eff_scale, 0.02) } else { std.f32.min(dpr, 99.0) }
+    p.host.o.scale = paint_scale
+    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
+    let shot = try {
+        let area = p.screenshot_clip(web.ShotOptions { clip: .Some(clip), transparent: c.transparent })?
+        screenshot(mut p, area, c.transparent)?
+    }
+    p.host.o.scale = was
+    let page_sz = p.host.view.tree.page
+    let content_w = std.f32.max(page_sz.w, size.w)
+    let content_h = std.f32.max(page_sz.h, size.h)
+    c.fbs[i].marks = marks
+    c.fbs[i].dirty = false
+    let bm = match move shot {
+        .Ok(m) => move m
+        .Err(_) => {
+            fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
+            return
+        }
+    }
+    if tiny {
+        let tw = std.num.max(std.f32.ceil(size.w * dpr - 0.01).to_u32(), 1)
+        let th = std.num.max(std.f32.ceil(size.h * dpr - 0.01).to_u32(), 1)
+        if c.fbs[i].width > 0.0 { tw = std.num.min(tw, std.num.max(c.fbs[i].width.to_u32(), 1)) }
+        if c.fbs[i].height > 0.0 { th = std.num.min(th, std.num.max(c.fbs[i].height.to_u32(), 1)) }
+        if tw < bm.w || th < bm.h { bm = smaller(bm, tw, th) }
+    }
+    let raster.Bitmap { w, h, px } = move bm
+    if !changed { fb_refresh_pointer(mut c, mut p, size) }
+    let caret = fb_focused_caret(mut p)
+    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+    if !changed && c.fbs[i].emitted > 0 && hash == c.fbs[i].hash && caret_eq(c.fbs[i].last_caret, caret) {
+        p.host.paint_cache.spare_px = move px
+        fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
+        return
+    }
+    let session = c.fbs[i].session
+    let at = p.host.io.now_ms() / 1000.0
+    let caret_json = match caret {
+        .Some(cr) => "{\"x\":${num(cr.x.to_f64())},\"y\":${num(cr.y.to_f64())},\"h\":${num(cr.h.to_f64())}}"
+        .None => "null"
+    }
+    if px.len() > c.fbs[i].slot_bytes {
+        let req = px.len()
+        p.host.paint_cache.spare_px = move px
+        fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
+        c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":$req,\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
+        return
+    }
+    let slot = (c.fbs[i].emitted % c.fbs[i].slots.to_u64()).to_u32()
+    let offset = slot.to_u64() * c.fbs[i].slot_bytes
+    let byte_len = px.len()
+    let wrote = Replies.fb_write(c.fbs[i].fd, offset, px)
+    p.host.paint_cache.spare_px = move px
+    fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
+    if !wrote { return }
+    c.fb_seq += 1
+    let seq = c.fb_seq
+    c.fbs[i].hash = hash
+    c.fbs[i].last_caret = caret
+    c.fbs[i].emitted += 1
+    c.fbs[i].sent = seq
+    c.fbs[i].in_flight.push(seq)
+    c.emit_to(session, "Blood.framebufferReady", "{\"seq\":$seq,\"overflow\":false,\"slot\":$slot,\"offset\":$offset,\"byteLength\":$byte_len,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
+}
+
+/// Resolve the CSS cursor and link URL under `(doc, node, pt)`.
+priv fn pointer_info(mut p: web.Page, doc: u32, node: base.NodeId, pt: base.Point) -> (str, str) {
+    if node.is_none() || doc >= p.host.documents() { return ("default", "") }
+    let back = p.host.at
+    p.host.enter(doc)
+    defer { p.host.enter(back) }
+    if p.host.view.retired { return ("default", "") }
+    p.host.ensure_style()
+    let is_text = p.host.doc.at(node).kind is .Text || (pt.x >= 0.0 && pt.y >= 0.0 && web.hit_is_text(mut p.host, pt.x, pt.y))
+    let el = node
+    while el.is_some() && !(p.host.doc.at(el).kind is .Element) { el = p.host.doc.at(el).parent }
+    let cursor = "auto"
+    if el.is_some() {
+        let s = css.style_id(p.host.view.styles, el, .None)
+        if s != css.NO_STYLE {
+            let raw = p.host.view.styles.texts[p.host.view.styles.pool[s].text].cursor
+            if !raw.is_empty() { cursor = raw.clone() }
+        }
+    }
+    let hover = ""
+    let cur = el
+    while cur.is_some() {
+        let k = p.host.doc.at(cur)
+        if k.kind is .Element && k.ns is .Html && (k.name == base.atom.A || k.name == base.atom.AREA) {
+            if p.host.doc.attr(cur, base.atom.HREF) is .Some(raw_href) {
+                let trimmed = raw_href.trim()
+                if !trimmed.is_empty() {
+                    let base_href: view str = if p.host.doc.base_url.is_empty() { p.host.doc.url } else { p.host.doc.base_url }
+                    hover = match try std.url.resolve(base_href, trimmed) {
+                        .Ok(u) => u.text.clone()
+                        .Err(_) => base.own(trimmed)
+                    }
+                }
+                break
+            }
+        }
+        cur = k.parent
+    }
+    if cursor == "auto" {
+        cursor = if !hover.is_empty() { "pointer" } else if is_text { "text" } else { "default" }
+    }
+    (cursor, hover)
+}
+
+/// Update hovered cursor/link state and notify attached framebuffer sessions on change.
+priv fn fb_pointer_update(mut c: Cdp, mut p: web.Page, doc: u32, node: base.NodeId, pt: base.Point) {
+    let (cursor, hover) = pointer_info(mut p, doc, node, pt)
+    if cursor == c.input.cursor && hover == c.input.hover_url { return }
+    c.input.cursor = cursor.clone()
+    c.input.hover_url = hover.clone()
+    let payload = "{\"cursor\":${q(cursor)},\"hoverUrl\":${q(hover)}}"
+    for i in 0..c.fbs.len() {
+        c.emit_to(c.fbs[i].session, "Blood.pointerState", payload)
+    }
+}

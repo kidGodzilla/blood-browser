@@ -178,6 +178,7 @@ priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys
     f.targets[t].fresh = false
     for s in 1..n {
         if !f.sessions[s].live || f.sessions[s].target != t.to_u32() || f.sessions[s].kind is .Browser | .Tab { continue }
+        front_release_fb(mut f, s.to_u32())
         let asked = std.mem.take(mut f.sessions[s].asked)
         let peer = f.sessions[s].peer
         let sid = f.sessions[s].sid.clone()
@@ -336,6 +337,29 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
         if held { if f.sessions[s].worker != NONE_IX { run_worker(mut f, f.sessions[s].worker) } else { maybe_run(mut f, t) } }
         return
     }
+    if method == "Blood.attachFramebuffer" {
+        if !(f.sessions[s].kind is .Page) {
+            reply(mut f, peer, id, sid, .Err(unknown(method)))
+            return
+        }
+        let t = f.sessions[s].target.to_u64()
+        if f.targets[t].crashed {
+            reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed")))
+            return
+        }
+        if f.sessions[s].asked.contains(id) {
+            reply(mut f, peer, id, sid, .Err(cdp_params("Duplicate pending command id")))
+            return
+        }
+        if v.is_null() { v = std.json.decode_value_bytes(body, 512) ?? return }
+        let params = j_at(v, "params")
+        let wire = front_attach_fb(mut f, peer, s, id, sid, params) catch {
+            CdpError { code, message } => { reply(mut f, peer, id, sid, .Err(CdpError { code, message })); return }
+        }
+        f.sessions[s].asked.push(id)
+        to_page(mut f, t, FRAME_CDP, s, wire)
+        return
+    }
     if page && !front_method(method) {
         let t = f.sessions[s].target.to_u64()
         if f.targets[t].crashed {
@@ -343,10 +367,13 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
             else { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))) }
             return
         }
-        // The reply to a trace command decides the reservation. Don't let
-        // another in-flight page command share that request ID.
+        // The reply to a trace or framebuffer lifecycle command decides ownership.
+        // Don't let another in-flight page command share that request ID.
         let tracing = method is "Tracing.start" | "Tracing.end"
-        if f.sessions[s].trace_start == .Some(id) || f.sessions[s].trace_end == .Some(id) || tracing && f.sessions[s].asked.contains(id) {
+        let fb_detach = method == "Blood.detachFramebuffer" && f.sessions[s].kind is .Page
+        if f.sessions[s].trace_start == .Some(id) || f.sessions[s].trace_end == .Some(id)
+            || f.sessions[s].fb_pending.any({ x => x.0 == id })
+            || (tracing || fb_detach) && f.sessions[s].asked.contains(id) {
             reply(mut f, peer, id, sid, .Err(cdp_params("Duplicate pending command id")))
             return
         }
@@ -355,6 +382,7 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
                 CdpError { code, message } => { reply(mut f, peer, id, sid, .Err(CdpError { code, message })); return }
             }
         }
+        if fb_detach { f.sessions[s].fb_pending.push((id, "")) }
         f.sessions[s].asked.push(id)
         to_page(mut f, t, FRAME_CDP, s, body)
         return

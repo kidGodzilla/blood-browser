@@ -76,7 +76,7 @@ All in `pkg/app` unless a path is given.
 | `cdp_net` | `Network` |
 | `cdp_fetch`, `cdp_download`, `cdp_upload` | `Fetch`, credentials, files in and out |
 | `cdp_runtime`, `cdp_objects` | `Runtime` and remote objects |
-| `cdp_axtree`, `cdp_heap`, `cdp_coverage`, `cdp_screencast` | The accessibility tree, heap queries and snapshots, coverage, screencasts |
+| `cdp_axtree`, `cdp_heap`, `cdp_coverage`, `cdp_screencast`, `cdp_framebuffer` | The accessibility tree, heap queries and snapshots, coverage, screencasts, shared-memory framebuffers |
 | `cdp_dom`, `cdp_input`, `cdp_a11y`, `cdp_emulation`, `cdp_capture`, `cdp_commands` | The domains of those names; `Page` and the small domains in the last |
 | `pkg/net/tap.blood` | The view of a page's traffic |
 | `pkg/engine/web/inspect.blood`, `user_input.blood` | Hooks in the engine |
@@ -225,3 +225,36 @@ await c.detach()
 
 Run `node tests/cdp/observation.mjs BIN` and `node tests/cdp/checkpoint.mjs BIN`
 with Playwright Core installed to print the evidence from local fixtures.
+
+## Shared-memory framebuffer
+
+These experimental commands stream premultiplied RGBA8 frames from a page
+session into a browser-managed regular file mapped into memory, avoiding PNG
+and base64 encoding for native GUI shells.
+
+- `Blood.attachFramebuffer({ slotBytes, slots, minIntervalMs, maxFramesInFlight, maxWidth, maxHeight })`
+  is accepted on page sessions over local loopback or `--remote-debugging-pipe`
+  connections (worker sessions return `-32601`; caller-supplied `path` is
+  rejected). The front process allocates an exclusive `0600` file of
+  `slots * slotBytes` bytes inside a private `0700` directory (`slots` clamped
+  to `2..=4`, `slotBytes` between `4096` and `268_435_456`, `minIntervalMs`
+  between `1` and `1000`) and returns `{ ok, path, slots, slotBytes, minIntervalMs, maxFramesInFlight }`
+  for the client to map read-only.
+- `Blood.framebufferReady` fires when a frame is written at
+  `offset = slot * slotBytes` (`overflow: false`) or when the frame exceeds
+  `slotBytes` (`overflow: true`, `requiredBytes`). The event also carries
+  `width`, `height`, `deviceScaleFactor`, `viewportWidth`, `viewportHeight`,
+  `scrollX`, `scrollY`, `contentWidth`, `contentHeight`, `cursor`, `hoverUrl`,
+  `caret` (`{ x, y, h }` or `null`), and `timestamp`.
+- `Blood.framebufferAck({ seq })` acknowledges frames up to `seq` so backpressure
+  can advance (`maxFramesInFlight` defaults to `max(1, slots - 1)`). Duplicate
+  or out-of-range `seq` values are ignored.
+- `Blood.pointerState` fires on pointer movement whenever the resolved CSS
+  `cursor` or hovered link `hoverUrl` changes, even when no pixels change.
+- `Blood.detachFramebuffer()` closes the worker file descriptor, unlinks the
+  front-managed backing file, and releases the reusable pixel buffer when no
+  framebuffer remains attached. Descriptors and backing files are also cleaned
+  up automatically on re-attach, session detach, tab close, and browser exit.
+
+Run `node tests/cdp/framebuffer.mjs BIN` to verify attach, pixel readback,
+overflow handling, `Blood.pointerState`, caret reporting, and cleanup.

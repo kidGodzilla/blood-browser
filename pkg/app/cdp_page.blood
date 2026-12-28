@@ -125,6 +125,9 @@ pub struct Cdp {
     /// Console calls and exceptions of the documents there are.
     past: Vec<Said> = []
     casts: Vec<Cast> = []
+    fbs: Vec<Framebuffer> = []
+    /// Monotonic frame sequence counter across framebuffer attachments on this page.
+    fb_seq: u64 = 0
     /// The worker whose session sent the command that runs, 0 for the page.
     home: u32 = 0
     /// It sees the whole page: `PageSess.whole`.
@@ -301,6 +304,12 @@ priv service Replies {
     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>);
     /// Wait until `until` for a command, which goes to `wire`, or for something on `io`'s channel.
     fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>);
+    /// Open a pre-sized regular file for raw framebuffer output, returning raw fd or -1.
+    fn fb_open(path: str, min_bytes: u64) -> i32;
+    /// Write premultiplied RGBA8 bytes at `offset` into an attached framebuffer fd.
+    fn fb_write(fd: i32, offset: u64, bytes: [u8]) -> bool;
+    /// Close an attached framebuffer fd.
+    fn fb_close(fd: i32);
 }
 
 /// Whether the reader thread has the wire, and every answer goes through the writer.
@@ -410,9 +419,10 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             let gone = page.host.window_doc(tabs[k].window) == web.NO_SLOT && !tabs[k].early
             if gone { tabs[k].tell_front("{\"op\":\"close\"}") }
             send_reply(mut tabs[k], page.host.tools)
-            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
+            if gone { fb_close_all(mut tabs[k]); damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
             look = std.num.min(look, next_look(tabs[k], page))
             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
+            look = std.num.min(look, fb_tick(mut tabs[k], mut page))
             send_reply(mut tabs[k], page.host.tools)
             k += 1
         }
@@ -465,6 +475,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             send_reply(mut tabs[t], page.host.tools)
         }
     }
+    for i in 0..tabs.len() { fb_close_all(mut tabs[i]) }
     // A close request is a barrier, not a navigation: no more script or
     // callbacks, including unload handlers, after this point.
     if damaged || page.host.unsettled || !page.host.notes.is_empty() || page.host.view.error.is_some()
@@ -595,7 +606,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
     any
 }
 
-priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks } {
+priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks, Replies } {
     if f.len() < 5 { return }
     let session = f[1].to_u32() | (f[2].to_u32() << 8) | (f[3].to_u32() << 16) | (f[4].to_u32() << 24)
     let v = std.json.decode_value_bytes(f[5..], 512) catch { std.json.Bad { .. } => { c.damaged = true; return } }
@@ -656,7 +667,7 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
     }
 }
 
-priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {
+priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) needs { Replies } {
     match j_str(v, "op") {
         "desktop" => apply_desktop(mut c,mut p,v)
         "inspectorInfo" => p.inspector_info(j_str(v,"url"),j_str(v,"title"))
@@ -690,6 +701,8 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
                 c.trace = Trace { events: std.bytes.Bytes.new(), before: Map.new() }
             }
             c.casts.retain { x => x.session != session }
+            fb_detach_session(mut c, session)
+            if c.fbs.is_empty() { p.host.paint_cache.spare_px = [] }
             p.host.platform.observe_storage = c.sess.any({ s => s.storage })
             c.cover.debug.retain { s => s != session }
             c.cover.css.retain { s => s != session }

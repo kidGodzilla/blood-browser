@@ -106,6 +106,7 @@ priv fn end_session(mut f: Front, s: u32, say_so: bool) needs { std.sys.Host, st
         if f.sessions[s].worker != NONE_IX { run_worker(mut f, f.sessions[s].worker) } else { maybe_run(mut f, t) }
     }
     f.sessions[s].filter = []
+    front_release_fb(mut f, s)
     for i in 0..f.contexts.len() { f.contexts[i].watchers.retain { x => x != s } }
     f.free_sessions.push(s)
 }
@@ -312,4 +313,8 @@ priv struct Sess {
     trace_end: Option<i64> = .None
     /// Commands its page process has yet to answer: they fail when it ends.
     asked: Vec<i64> = []
+    /// Front-managed framebuffer shm backing file currently open in the worker.
+    fb_path: str = ""
+    /// Pending `(command_id, new_path)` for in-flight `Blood.attachFramebuffer` / `Blood.detachFramebuffer`.
+    fb_pending: Vec<(i64, str)> = []
 }

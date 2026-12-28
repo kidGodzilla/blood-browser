@@ -532,3 +532,15 @@ test "direct render_with callers without scene_for reflect same-document stylesh
     assert pixel(after, 15, 15) == rgb(0, 0, 255)
     assert after.px == fresh.px
 }
+
+test "spare_px reuses pixel buffer across renders without stale bytes" {
+    let pg = page(40.0, 40.0)
+    let _ = add_box(mut pg, 1, "div", rect(4.0, 4.0, 16.0, 16.0), rgb(200, 30, 40))
+    let cache = Cache.new()
+    let o = Options { clip: rect(0.0, 0.0, 40.0, 40.0), scale: 1.0, backdrop: base.WHITE }
+    let first = render_with(mut cache, pg.t, pg.d, pg.s, mut pg.db, pg.im, o)
+    let expected = first.px.clone()
+    cache.spare_px = move first.px
+    let second = render_with(mut cache, pg.t, pg.d, pg.s, mut pg.db, pg.im, o)
+    assert second.px == expected
+}

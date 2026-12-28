@@ -3,7 +3,7 @@
 /// nor a poller is reused. Keep all authority outside the page loop.
 namespace app
 
-priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
+priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll, std.sys.Fs } {
     fn send(bytes: [u8]) -> bool { write_full(bytes) }
     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) { line_read(mut line, rest, mut wire) }
     fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>) {
@@ -16,6 +16,35 @@ priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
         }
         line.bell.disarm()
         if line.events.any({ e => e.token.raw == LINE_WIRE }) { line_read(mut line, rest, mut wire) }
+    }
+    fn fb_open(path: str, min_bytes: u64) -> i32 {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch { _ => return -1 }
+        let ok = (try std.sys.Fs.size(fd)) is .Ok(sz) && sz >= min_bytes
+        if !ok {
+            let _ = try std.sys.Fs.close(move fd)
+            return -1
+        }
+        std.os.into_raw(move fd)
+    }
+    fn fb_write(raw: i32, offset: u64, bytes: [u8]) -> bool {
+        if raw < 0 { return false }
+        let fd = std.os.from_raw(raw)
+        let at: u64 = 0
+        let ok = true
+        while at < bytes.len() {
+            match try std.sys.Fs.write_at(fd, offset + at, bytes[at..]) {
+                .Ok(n) => {
+                    if n == 0 { ok = false; break }
+                    at += n
+                }
+                .Err(_) => { ok = false; break }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        ok
+    }
+    fn fb_close(raw: i32) {
+        if raw >= 0 { let _ = try std.sys.Fs.close(std.os.from_raw(raw)) }
     }
 }
 
@@ -236,7 +265,7 @@ priv fn set_network(mut job: Job, config: CdpPageConfig) {
 /// Return the ticket only after the page, its popups, workers and heaps
 /// have been destroyed and both input threads have dropped their handles.
 priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
-    needs { std.sys.Env, std.sys.Poll, std.tasks.Tasks, Sys } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, Sys } {
     let head: [u8; 4] = [0; 4]
     if !read_full(mut head) { return 0 }
     let n = std.bytes.load_u32_le(head, 0).to_u64()
