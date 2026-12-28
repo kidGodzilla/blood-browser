@@ -43,3 +43,35 @@ test "long file labels keep their suffix and do not split combining marks" {
     assert shown.starts_with("e\u{0301}") && shown.ends_with("pdf") && shown.contains("…")
     assert shape_line(mut db,ts,shown).width <= width
 }
+
+test "editor caret position advances across characters, wrapped rows, and newlines" {
+    let db = fonts.FontDb.new()
+    let ts = test_text()
+    let (x0, y0, h0) = editor_caret_pos(mut db, ts, "abc\ndef", 200.0, true, 0)
+    let (x1, y1, _) = editor_caret_pos(mut db, ts, "abc\ndef", 200.0, true, 2)
+    let (x2, y2, _) = editor_caret_pos(mut db, ts, "abc\ndef", 200.0, true, 4)
+    assert x0 == 0.0 && y0 == 0.0 && h0 > 0.0
+    assert x1 > 0.0 && y1 == 0.0
+    assert x2 == 0.0 && y2 == h0
+    // Soft-wrapping moves the caret to the second visual row.
+    let w = shape_line(mut db, ts, "one ").width + 1.0
+    let (wx, wy, _) = editor_caret_pos(mut db, ts, "one two", w, true, 5)
+    assert wx > 0.0 && wy == h0
+    // Right-aligned, centered, and RTL carets match paint_label's row origin.
+    let row_w = shape_line(mut db, ts, "abc").width
+    let right_ts = test_text()
+    right_ts.align = .Right
+    let (rx0, _, _) = editor_caret_pos(mut db, right_ts, "abc", 200.0, true, 0)
+    let (rx3, _, _) = editor_caret_pos(mut db, right_ts, "abc", 200.0, true, 3)
+    assert std.f32.abs(rx0 - (200.0 - row_w)) < 0.01 && std.f32.abs(rx3 - 200.0) < 0.01
+    let center_ts = test_text()
+    center_ts.align = .Center
+    let (cx0, _, _) = editor_caret_pos(mut db, center_ts, "abc", 200.0, true, 0)
+    let (cx3, _, _) = editor_caret_pos(mut db, center_ts, "abc", 200.0, true, 3)
+    assert std.f32.abs(cx0 - (200.0 - row_w) * 0.5) < 0.01 && std.f32.abs(cx3 - (200.0 + row_w) * 0.5) < 0.01
+    let rtl_ts = test_text()
+    rtl_ts.direction = .Rtl
+    let (dx0, _, _) = editor_caret_pos(mut db, rtl_ts, "abc", 200.0, true, 0)
+    let (dx3, _, _) = editor_caret_pos(mut db, rtl_ts, "abc", 200.0, true, 3)
+    assert std.f32.abs(dx0 - 200.0) < 0.01 && dx3 < dx0
+}

@@ -507,6 +507,17 @@ pub fn pointer_hit(mut h: Host, x: f32, y: f32) -> base.NodeId {
     }
     n
 }
+/// Whether the topmost visible layout box at `(x, y)` is a text run (for `cursor: auto` -> I-beam).
+pub fn hit_is_text(mut h: Host, x: f32, y: f32) -> bool {
+    let list = hits_at(mut h, x, y)
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if !hit_visible(h, list[i].box) { continue }
+        return h.view.tree.boxes[list[i].box].kind is .Text
+    }
+    false
+}
 /// Every element at a point, the topmost first.
 pub fn hit_list(mut h: Host, x: f32, y: f32) -> Vec<base.NodeId> { elements_at(mut h, x, y, false) }
 pub fn DocumentOrShadowRoot_element_from_point(mut rt: js.Runtime, this: base.NodeId, x: f64, y: f64) -> base.NodeId {

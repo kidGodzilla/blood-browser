@@ -104,3 +104,105 @@ priv fn textarea_size(mut h: Host, n: base.NodeId, ts: css.TextStyle, width: f32
     let end = label.floor_char_boundary(std.num.min(len, 1048576))
     paint.editor_size(mut h.db, ts, label[..end], width, wrap)
 }
+
+/// Measure a single-line control label using the same fallback font and bidi
+/// span selection as `paint_label`, bounded to 65,536 bytes by `label_spans`.
+priv fn measure_label_width(mut db: fonts.FontDb, ts: css.TextStyle, line: str) -> f32 {
+    if line.is_empty() { return 0.0 }
+    let rtl = ts.direction is .Rtl
+    let spans = db.label_spans(fonts.Query {
+        families: ts.families.clone(), weight: ts.weight, stretch: ts.stretch, slant: ts.slant
+    }, ts.lang, line, rtl)
+    let opts = fonts.ShapeOptions {
+        size: ts.size, rtl, letter_spacing: ts.letter_spacing, word_spacing: ts.word_spacing, lang: ts.lang.clone()
+    }
+    let width: f32 = 0.0
+    for span in spans {
+        opts.rtl = span.rtl
+        width += db.shape(line[span.start..span.end], span.face, opts).width
+    }
+    width
+}
+
+/// Viewport-relative caret rectangle `(x, y, w, h)` for a focused text `<input>` or `<textarea>`.
+pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
+    let n = input_focused(h)
+    if n.is_none() || !connected(h.doc, n) || !is_field(h.doc, n) { return .None }
+    let is_ta = h.doc.is_element(n, base.atom.TEXTAREA)
+    if !is_ta && !input_scrolls(h.doc, n) && input_type(h.doc, n) != "number" { return .None }
+    h.ensure_layout()
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE || b >= h.view.tree.boxes.len() { return .None }
+    let box = h.view.tree.boxes[b]
+    if box.style >= h.view.styles.pool.len() { return .None }
+    let text_ix = h.view.styles.pool[box.style].text
+    if text_ix >= h.view.styles.texts.len() { return .None }
+    let ts = h.view.styles.texts[text_ix].clone()
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    let dirty = ix < h.html_api.data.len() && h.html_api.data[ix].dirty
+    let start_u: u32 = if ix < h.html_api.data.len() { h.html_api.data[ix].start } else { 0 }
+    let end_u: u32 = if ix < h.html_api.data.len() { h.html_api.data[ix].end } else { 0 }
+    if start_u != end_u { return .None }
+    let lx: f32 = 0.0
+    let ly: f32 = 0.0
+    let lh: f32 = 0.0
+    if is_ta {
+        let inner_x = box.border.l + box.padding.l
+        let inner_y = box.border.t + box.padding.t
+        let inner_w = std.f32.max(1.0, box.client_width() - box.padding.l - box.padding.r)
+        let value = if dirty { h.html_api.data[ix].value.clone() } else { html_lf(child_text(h.doc, n)) }
+        let byte_pos = unit_to_byte(value, start_u)
+        let cap = value.floor_char_boundary(std.num.min(value.len(), 65536))
+        if byte_pos > cap { return .None }
+        let wrap = lower(ha(h.doc, n, "wrap")) != "off"
+        let (cx, cy, ch) = paint.editor_caret_pos(mut h.db, ts, value[..cap], inner_w / ts.zoom, wrap, byte_pos)
+        lx = inner_x - box.scroll_x + cx * ts.zoom
+        ly = inner_y - box.scroll_y + cy * ts.zoom
+        lh = ch * ts.zoom
+        if lx < box.border.l - 1.0 || lx > box.w - box.border.r + 1.0 { return .None }
+        if ly + lh < box.border.t || ly > box.h - box.border.b { return .None }
+    } else {
+        let area = paint.text_input_area(h.view.styles, box)
+        let inner_x = area.x
+        let inner_y = area.y
+        let inner_w = std.f32.max(1.0, area.w)
+        let inner_h = std.f32.max(1.0, area.h)
+        let raw_val = if dirty { h.html_api.data[ix].value.clone() } else { base.own(ha(h.doc, n, "value")) }
+        let byte_pos = unit_to_byte(raw_val, start_u)
+        let is_pw = input_type(h.doc, n) == "password"
+        // Match the painter's 65,536-byte label cap before allocating or shaping.
+        // Password bullets expand 1 char to 3 UTF-8 bytes (`•`).
+        let max_bytes: u64 = if is_pw { 21845 } else { 65536 }
+        let cap = raw_val.floor_char_boundary(std.num.min(raw_val.len(), max_bytes))
+        if byte_pos > cap { return .None }
+        let capped: view str = raw_val[..cap]
+        let full_val = if is_pw {
+            let dots = ""
+            for _ch in capped.chars() { dots.push("•") }
+            dots
+        } else { layout.label_case(ts, capped) }
+        let prefix = if is_pw {
+            let dots = ""
+            for _ch in capped[..byte_pos].chars() { dots.push("•") }
+            dots
+        } else { layout.label_case(ts, capped[..byte_pos]) }
+        let rtl = ts.direction is .Rtl
+        let full_w = measure_label_width(mut h.db, ts, full_val)
+        let pre_w = measure_label_width(mut h.db, ts, prefix)
+        let avail_w = inner_w / ts.zoom
+        let line_x = if ts.align is .Center { (avail_w - full_w) * 0.5 }
+            else if rtl || ts.align is .Right { avail_w - full_w } else { 0.0 }
+        let cx = if rtl { line_x + (full_w - pre_w) } else { line_x + pre_w }
+        lx = inner_x - box.scroll_x + cx * ts.zoom
+        lh = std.f32.min(inner_h, std.f32.max(ts.size * 1.25 * ts.zoom, 12.0 * ts.zoom))
+        ly = inner_y + std.f32.max(0.0, (inner_h - lh) * 0.5)
+        if lx < inner_x - 1.0 || lx > inner_x + inner_w + 1.0 { return .None }
+    }
+    let m = box_matrix(h, b, layout.NONE)
+    let p0 = m.apply(lx, ly)
+    let p1 = m.apply(lx, ly + lh)
+    let vx = (p0.x + p1.x) * 0.5
+    let vy = std.f32.min(p0.y, p1.y)
+    let vh = std.f32.max(1.0, std.f32.abs(p1.y - p0.y))
+    .Some(base.Rect { x: vx, y: vy, w: 1.5, h: vh })
+}

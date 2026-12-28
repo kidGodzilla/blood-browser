@@ -116,3 +116,101 @@ test "a frame blur leaves a self-refocused child inactive until a different targ
     // Once the listener is removed, a different target reactivates the parent frame.
     assert p.evaluate("i.onblur=null;b.focus();[document.activeElement===f,d.activeElement===b,d.hasFocus()].join()")? == "\"true,true,true\""
 }
+
+test "focused_caret_rect tracks input and textarea carets and hides on non-collapsed selection" {
+    let p = input_page("<input id=i value='hello' style='font:16px monospace;width:200px'><textarea id=t style='font:16px/20px monospace;width:200px;height:80px'>ab\ncd</textarea>")?
+    defer p.close()
+    assert focused_caret_rect(mut p.host).is_none()
+    let _ = p.evaluate("i.focus(); i.setSelectionRange(0, 0)")?
+    let .Some(r0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("i.setSelectionRange(5, 5)")?
+    let .Some(r1) = focused_caret_rect(mut p.host) else { assert false; return }
+    assert r1.x > r0.x && r0.h > 0.0
+    // Non-collapsed selection hides the caret.
+    let _ = p.evaluate("i.setSelectionRange(1, 3)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    // Textarea newline advances caret y.
+    let _ = p.evaluate("t.focus(); t.setSelectionRange(0, 0)")?
+    let .Some(t0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("t.setSelectionRange(3, 3)")?
+    let .Some(t1) = focused_caret_rect(mut p.host) else { assert false; return }
+    assert t1.y > t0.y && t1.h > 0.0
+}
+
+test "focused_caret_rect respects text-align and rtl direction" {
+    let p = input_page("<input id=l value='hi' style='font:16px monospace;width:200px;text-align:left'><input id=c value='hi' style='font:16px monospace;width:200px;text-align:center'><input id=r value='hi' style='font:16px monospace;width:200px;text-align:right'><input id=d value='hi' style='font:16px monospace;width:200px;direction:rtl'>")?
+    defer p.close()
+    let _ = p.evaluate("l.focus(); l.setSelectionRange(0, 0)")?
+    let .Some(rl) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("c.focus(); c.setSelectionRange(0, 0)")?
+    let .Some(rc) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("r.focus(); r.setSelectionRange(0, 0)")?
+    let .Some(rr) = focused_caret_rect(mut p.host) else { assert false; return }
+    // Compare offsets relative to each input's left edge.
+    let ll = std.num.parse_f64(p.evaluate("l.getBoundingClientRect().left")?)?
+    let cl = std.num.parse_f64(p.evaluate("c.getBoundingClientRect().left")?)?
+    let rl_edge = std.num.parse_f64(p.evaluate("r.getBoundingClientRect().left")?)?
+    let dl = std.num.parse_f64(p.evaluate("d.getBoundingClientRect().left")?)?
+    assert (rc.x.to_f64() - cl) > (rl.x.to_f64() - ll) + 40.0
+    assert (rr.x.to_f64() - rl_edge) > (rc.x.to_f64() - cl) + 40.0
+    // RTL logical start is on the right and moves left as selection advances.
+    let _ = p.evaluate("d.focus(); d.setSelectionRange(0, 0)")?
+    let .Some(rd0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("d.setSelectionRange(2, 2)")?
+    let .Some(rd2) = focused_caret_rect(mut p.host) else { assert false; return }
+    assert (rd0.x.to_f64() - dl) > 150.0 && rd2.x < rd0.x
+}
+
+test "focused_caret_rect transforms caret offset and height under CSS scale" {
+    let p = input_page("<input id=a value='hello' style='font:16px monospace;width:160px;height:24px'><input id=b value='hello' style='font:16px monospace;width:160px;height:24px;transform:scale(2);transform-origin:0 0'>")?
+    defer p.close()
+    let _ = p.evaluate("a.focus(); a.setSelectionRange(0, 0)")?
+    let .Some(a0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("a.setSelectionRange(5, 5)")?
+    let .Some(a5) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("b.focus(); b.setSelectionRange(0, 0)")?
+    let .Some(b0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("b.setSelectionRange(5, 5)")?
+    let .Some(b5) = focused_caret_rect(mut p.host) else { assert false; return }
+    let da = a5.x - a0.x
+    let db = b5.x - b0.x
+    assert da > 10.0 && std.f32.abs(db - da * 2.0) < 0.5
+    assert std.f32.abs(b0.h - a0.h * 2.0) < 0.5
+}
+
+test "focused_caret_rect applies text-transform when measuring input carets" {
+    let p = input_page("<input id=lo value='www' style='font:16px sans-serif;width:200px'><input id=up value='www' style='font:16px sans-serif;width:200px;text-transform:uppercase'><input id=raw value='WWW' style='font:16px sans-serif;width:200px'>")?
+    defer p.close()
+    let _ = p.evaluate("up.focus(); up.setSelectionRange(0, 0)")?
+    let .Some(u0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("up.setSelectionRange(3, 3)")?
+    let .Some(u3) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("raw.focus(); raw.setSelectionRange(0, 0)")?
+    let .Some(r0) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("raw.setSelectionRange(3, 3)")?
+    let .Some(r3) = focused_caret_rect(mut p.host) else { assert false; return }
+    assert std.f32.abs((u3.x - u0.x) - (r3.x - r0.x)) < 0.1
+}
+
+test "focused_caret_rect bounds oversized input values" {
+    let p = input_page("<input id=big style='font:16px monospace;width:200px'>")?
+    defer p.close()
+    let _ = p.evaluate("big.value = 'a'.repeat(100000); big.focus(); big.setSelectionRange(80000, 80000)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    let _ = p.evaluate("big.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_some()
+}
+
+test "focused_caret_rect matches native input text area even with CSS padding" {
+    let p = input_page("<input id=nat value='hi' style='font:16px monospace;padding:20px;width:200px'><input id=styled value='hi' style='font:16px monospace;padding:20px;border:1px solid #000;width:200px'>")?
+    defer p.close()
+    let _ = p.evaluate("nat.focus(); nat.setSelectionRange(0, 0)")?
+    let .Some(rn) = focused_caret_rect(mut p.host) else { assert false; return }
+    let _ = p.evaluate("styled.focus(); styled.setSelectionRange(0, 0)")?
+    let .Some(rs) = focused_caret_rect(mut p.host) else { assert false; return }
+    let nl = std.num.parse_f64(p.evaluate("nat.getBoundingClientRect().left")?)?
+    let sl = std.num.parse_f64(p.evaluate("styled.getBoundingClientRect().left")?)?
+    // Native input ignores CSS padding (4px inset); author-bordered input uses border + 20px padding (21px).
+    assert std.f64.abs((rn.x.to_f64() - nl) - 4.0) < 1.0
+    assert std.f64.abs((rs.x.to_f64() - sl) - 21.0) < 1.0
+}

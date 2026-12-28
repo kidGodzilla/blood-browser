@@ -365,9 +365,29 @@ priv fn native_frame(v: View, b: u32) -> bool {
 
 /// Whether the page's own style ended the native look: any border or background does, even one that
 /// changes nothing. For text fields a shadow is enough.
+priv fn styled_frame_at(css: css.Styles, ix: u32, shadow: bool) -> bool {
+    ix < css.resolved.len() && (css.resolved[ix].author_frame || shadow && css.resolved[ix].styled_frame)
+}
+
 priv fn framed_by_page(v: View, b: u32, shadow: bool) -> bool {
-    let ix = v.tree.boxes[b].style
-    ix < v.css.resolved.len() && (v.css.resolved[ix].author_frame || shadow && v.css.resolved[ix].styled_frame)
+    styled_frame_at(v.css, v.tree.boxes[b].style, shadow)
+}
+
+/// Text area inside a single-line text `<input>` in the box's own coordinates, matching `paint_control`.
+pub fn text_input_area(styles: css.Styles, box: layout.LBox) -> base.Rect {
+    let ix = box.style
+    let native = ix < styles.pool.len()
+        && !styles.pool[ix].appearance_none
+        && !styled_frame_at(styles, ix, true)
+    if native {
+        return rect(4.0, 3.0, max2(0.0, box.w - 8.0), max2(0.0, box.h - 6.0))
+    }
+    rect(
+        box.border.l + box.padding.l,
+        box.border.t + box.padding.t,
+        max2(0.0, box.w - box.border.l - box.border.r - box.padding.l - box.padding.r),
+        max2(0.0, box.h - box.border.t - box.border.b - box.padding.t - box.padding.b),
+    )
 }
 
 priv fn push_button(d: dom.Document, n: base.NodeId) -> bool {

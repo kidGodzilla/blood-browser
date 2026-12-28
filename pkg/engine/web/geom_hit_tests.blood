@@ -138,3 +138,14 @@ test "inline paint and hit layering agree for containment radii and vertical fra
     assert shot.px[(75 * shot.w + 95) * 4 + 1] == 255 && shot.px[(75 * shot.w + 95) * 4] == 0
     assert shot.px[(185 * shot.w + 70) * 4] == 255 && shot.px[(185 * shot.w + 70) * 4 + 1] == 0
 }
+
+test "hit_is_text distinguishes text runs from empty containers" {
+    let p = input_page("""
+        <style>body{margin:0;font:20px/30px monospace}</style>
+        <p style="margin:0">Hello world</p>
+        <div style="width:120px;height:40px;background:#eee"></div>
+        """)?
+    defer p.close()
+    assert hit_is_text(mut p.host, 10.0, 12.0)
+    assert !hit_is_text(mut p.host, 10.0, 45.0)
+}

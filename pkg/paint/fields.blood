@@ -108,6 +108,39 @@ pub fn editor_place(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f
     text.len()
 }
 
+/// `(x, y, line_height)` of the caret at `byte_pos` inside a `<textarea>` drawn by `draw_editor`.
+pub fn editor_caret_pos(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool, byte_pos: u64) -> (f32, f32, f32) {
+    let m = primary_metrics(mut db, ts)
+    let height = editor_line_height(ts, m)
+    let rtl = ts.direction is .Rtl
+    let top: f32 = 0.0
+    let base: u64 = 0
+    for line in text.split("\n") {
+        let run = shape_line(mut db, ts, line)
+        let ends: Vec<u64> = if wrap { editor_rows(line, run, width) } else { [line.len()] }
+        let start: u64 = 0
+        for k in 0..ends.len() {
+            let end = ends[k]
+            let is_last = k + 1 == ends.len()
+            if byte_pos >= base + start && (byte_pos < base + end || (is_last && byte_pos <= base + end)) {
+                let rel = std.num.min(byte_pos - base, end)
+                let slice_end = line.floor_char_boundary(rel)
+                let row_w = if end > start { shape_line(mut db, ts, line[start..end]).width } else { 0.0 }
+                let pre_w = if slice_end > start { shape_line(mut db, ts, line[start..slice_end]).width } else { 0.0 }
+                let line_x = if ts.align is .Center { (width - row_w) * 0.5 }
+                    else if rtl || ts.align is .Right { width - row_w } else { 0.0 }
+                let x = if rtl { line_x + (row_w - pre_w) } else { line_x + pre_w }
+                return (x, top, height)
+            }
+            top += height
+            start = end
+        }
+        base += line.len() + 1
+    }
+    let empty_x = if ts.align is .Center { width * 0.5 } else if rtl || ts.align is .Right { width } else { 0.0 }
+    (empty_x, top, height)
+}
+
 /// Default en-US segmented editor. This formats the label only; validation
 /// and the value exposed to scripts stay in the HTML bindings.
 priv fn date_label(kind: str, value: str) -> Option<str> {
