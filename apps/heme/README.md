@@ -47,7 +47,7 @@ Override the engine binary path with `--bin /path/to/blood-browser` or `HEME_BLO
 | `Cmd/Ctrl + W` | Close active tab |
 | `Cmd/Ctrl + R` | Reload |
 | `Cmd/Ctrl + [` / `]` | Back / Forward |
-| `Cmd/Ctrl + C` / `V` | Copy page selection / Paste text |
+| `Cmd/Ctrl + C` / `X` / `V` | Copy / Cut page selection, Paste text |
 | `Cmd+Option+I` / `Ctrl+Shift+I` | Toggle Console / JS REPL drawer |
 | `Cmd/Ctrl + 1..9` | Switch to tab 1–9 |
 | Right-click page | Context menu (Back, Forward, Reload, Copy, Open/Copy Link, Console) |

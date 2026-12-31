@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-#[cfg(not(unix))]
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -133,6 +132,8 @@ pub enum EngineEvent {
     TargetClosed {
         target_id: String,
     },
+    /// The engine process went away; nothing further arrives from this client.
+    EngineExited,
     Error(String),
 }
 
@@ -215,10 +216,53 @@ enum ReplyTag {
     CopySelection,
 }
 
+/// Largest frame edge, in device pixels, that Heme uploads as one GPU texture.
+pub const MAX_FRAME_EDGE: u32 = 8192;
+
+/// How long the engine gets to exit by itself, so that it removes its framebuffer files.
+const EXIT_GRACE: Duration = Duration::from_millis(1500);
+
+/// A single CDP message larger than this means the stream is corrupt.
+#[cfg(unix)]
+const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Returns the selected text, never from a password field.
+const SELECTION_JS: &str = r#"(cut) => {
+  const a = document.activeElement;
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) {
+    if (a.type === 'password') return '';
+    const from = a.selectionStart, to = a.selectionEnd;
+    if (from != null && to != null && to > from) {
+      const text = a.value.slice(from, to);
+      if (cut && !a.readOnly && !a.disabled) {
+        a.setRangeText('', from, to, 'start');
+        a.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteByCut' }));
+      }
+      return text;
+    }
+  }
+  const text = window.getSelection ? String(window.getSelection()) : '';
+  if (cut && text && a && a.isContentEditable) document.execCommand('delete');
+  return text;
+}"#;
+
+fn attach_framebuffer_params(slot_bytes: usize, slots: u32) -> Value {
+    json!({
+        "slotBytes": slot_bytes,
+        "slots": slots,
+        "minIntervalMs": 8,
+        "maxWidth": MAX_FRAME_EDGE,
+        "maxHeight": MAX_FRAME_EDGE,
+    })
+}
+
 pub struct BloodClient {
     child: Child,
     tx: Sender<CdpReq>,
     rx: Receiver<EngineEvent>,
+    /// Wakes the transport thread out of `poll` when a request is queued.
+    #[cfg(unix)]
+    wake: File,
 }
 
 impl BloodClient {
@@ -229,7 +273,16 @@ impl BloodClient {
         repaint_ctx: egui::Context,
     ) -> Result<Self, String> {
         let (c_read, p_write) = make_pipe()?;
-        let (p_read, c_write) = make_pipe()?;
+        let (p_read, c_write) = match make_pipe() {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe {
+                    libc::close(c_read);
+                    libc::close(p_write);
+                }
+                return Err(e);
+            }
+        };
 
         let mut cmd = Command::new(&binary);
         cmd.arg("serve")
@@ -280,7 +333,7 @@ impl BloodClient {
             });
         }
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 unsafe {
@@ -300,22 +353,42 @@ impl BloodClient {
         }
         let rx_file = unsafe { File::from_raw_fd(p_read) };
         let tx_file = unsafe { File::from_raw_fd(p_write) };
-        set_nonblocking(rx_file.as_raw_fd())?;
-
+        // From here the child is reaped by `Drop` if anything fails.
         let (tx, req_rx) = mpsc::channel::<CdpReq>();
         let (ev_tx, rx) = mpsc::channel::<EngineEvent>();
+        let wake_fds = make_pipe().and_then(|(r, w)| {
+            let (r, w) = unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) };
+            set_nonblocking(rx_file.as_raw_fd())?;
+            set_nonblocking(r.as_raw_fd())?;
+            set_nonblocking(w.as_raw_fd())?;
+            Ok((r, w))
+        });
+        let (wake_rx, wake) = match wake_fds {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(tx_file);
+                reap(&mut child);
+                return Err(e);
+            }
+        };
         let transport = CdpTransport::Pipe {
             rx: rx_file,
             tx: Some(tx_file),
-            rx_buf: Vec::with_capacity(8192),
+            wake: wake_rx,
+            framer: Framer::default(),
         };
 
+        let client = Self {
+            child,
+            tx,
+            rx,
+            wake,
+        };
         thread::Builder::new()
             .name("heme-cdp".into())
             .spawn(move || cdp_loop(transport, req_rx, ev_tx, repaint_ctx))
             .map_err(|e| format!("spawn cdp thread: {e}"))?;
-
-        Ok(Self { child, tx, rx })
+        Ok(client)
     }
 
     #[cfg(not(unix))]
@@ -376,6 +449,13 @@ impl BloodClient {
         self.child.id()
     }
 
+    fn request(&self, req: CdpReq) {
+        let _ = self.tx.send(req);
+        // A full pipe already holds a wake-up.
+        #[cfg(unix)]
+        let _ = (&self.wake).write(&[1]);
+    }
+
     pub fn drain_events(&self) -> Vec<EngineEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
@@ -396,7 +476,7 @@ impl BloodClient {
         dpr: f32,
         dark: bool,
     ) {
-        let _ = self.tx.send(CdpReq::CreateTab {
+        self.request(CdpReq::CreateTab {
             tab_id,
             url,
             slot_bytes,
@@ -420,7 +500,7 @@ impl BloodClient {
         dpr: f32,
         dark: bool,
     ) {
-        let _ = self.tx.send(CdpReq::AttachExistingTarget {
+        self.request(CdpReq::AttachExistingTarget {
             tab_id,
             target_id,
             slot_bytes,
@@ -433,14 +513,14 @@ impl BloodClient {
     }
 
     pub fn close_tab(&self, session_id: String, target_id: String) {
-        let _ = self.tx.send(CdpReq::CloseTab {
+        self.request(CdpReq::CloseTab {
             session_id,
             target_id,
         });
     }
 
     pub fn navigate(&self, session_id: &str, url: &str) {
-        let _ = self.tx.send(CdpReq::Command {
+        self.request(CdpReq::Command {
             session_id: Some(session_id.to_string()),
             method: "Page.navigate".into(),
             params: json!({ "url": url }),
@@ -456,14 +536,14 @@ impl BloodClient {
     }
 
     pub fn go_back(&self, session_id: &str) {
-        let _ = self.tx.send(CdpReq::HistoryStep {
+        self.request(CdpReq::HistoryStep {
             session_id: session_id.to_string(),
             delta: -1,
         });
     }
 
     pub fn go_forward(&self, session_id: &str) {
-        let _ = self.tx.send(CdpReq::HistoryStep {
+        self.request(CdpReq::HistoryStep {
             session_id: session_id.to_string(),
             delta: 1,
         });
@@ -483,14 +563,10 @@ impl BloodClient {
     }
 
     pub fn reattach_framebuffer(&self, session_id: &str, slot_bytes: usize, slots: u32) {
-        let _ = self.tx.send(CdpReq::Command {
+        self.request(CdpReq::Command {
             session_id: Some(session_id.to_string()),
             method: "Blood.attachFramebuffer".into(),
-            params: json!({
-                "slotBytes": slot_bytes,
-                "slots": slots,
-                "minIntervalMs": 8,
-            }),
+            params: attach_framebuffer_params(slot_bytes, slots),
             tag: ReplyTag::AttachFramebuffer {
                 session_id: session_id.to_string(),
             },
@@ -588,12 +664,13 @@ impl BloodClient {
         self.send_session(session_id, "Input.insertText", json!({ "text": text }));
     }
 
-    pub fn copy_selection(&self, session_id: &str) {
-        let _ = self.tx.send(CdpReq::Command {
+    /// Put the page's selected text on the clipboard; `cut` also removes it from an editable field.
+    pub fn copy_selection(&self, session_id: &str, cut: bool) {
+        self.request(CdpReq::Command {
             session_id: Some(session_id.to_string()),
             method: "Runtime.evaluate".into(),
             params: json!({
-                "expression": "(() => { const a = document.activeElement; if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.selectionStart != null && a.selectionEnd != null && a.selectionEnd > a.selectionStart) return a.value.slice(a.selectionStart, a.selectionEnd); return window.getSelection ? String(window.getSelection()) : ''; })()",
+                "expression": format!("({SELECTION_JS})({cut})"),
                 "returnByValue": true,
             }),
             tag: ReplyTag::CopySelection,
@@ -601,7 +678,7 @@ impl BloodClient {
     }
 
     pub fn eval_console(&self, session_id: &str, expression: &str) {
-        let _ = self.tx.send(CdpReq::Command {
+        self.request(CdpReq::Command {
             session_id: Some(session_id.to_string()),
             method: "Runtime.evaluate".into(),
             params: json!({
@@ -624,7 +701,7 @@ impl BloodClient {
     }
 
     fn send_session(&self, session_id: &str, method: &str, params: Value) {
-        let _ = self.tx.send(CdpReq::Command {
+        self.request(CdpReq::Command {
             session_id: Some(session_id.to_string()),
             method: method.into(),
             params,
@@ -635,9 +712,70 @@ impl BloodClient {
 
 impl Drop for BloodClient {
     fn drop(&mut self) {
-        let _ = self.tx.send(CdpReq::Shutdown);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Closing the pipe asks the engine to exit, which removes its framebuffer files;
+        // killing it outright leaves them in the temporary directory.
+        self.request(CdpReq::Shutdown);
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + EXIT_GRACE;
+            while Instant::now() < deadline {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        reap(&mut self.child);
+    }
+}
+
+fn reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Splits the pipe's byte stream into NUL-terminated CDP messages.
+#[cfg(unix)]
+#[derive(Default)]
+struct Framer {
+    buf: Vec<u8>,
+    /// Start of the bytes not yet handed out.
+    head: usize,
+    /// Bytes before this hold no terminator.
+    scanned: usize,
+}
+
+#[cfg(unix)]
+impl Framer {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.head > 0 && self.head * 2 >= self.buf.len() {
+            self.buf.drain(..self.head);
+            self.scanned -= self.head;
+            self.head = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn next(&mut self) -> Option<String> {
+        let rel = self.buf[self.scanned..].iter().position(|&b| b == 0);
+        let Some(rel) = rel else {
+            self.scanned = self.buf.len();
+            return None;
+        };
+        let end = self.scanned + rel;
+        let msg = String::from_utf8_lossy(&self.buf[self.head..end]).into_owned();
+        self.head = end + 1;
+        self.scanned = self.head;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+            self.scanned = 0;
+        }
+        Some(msg)
+    }
+
+    fn pending(&self) -> usize {
+        self.buf.len() - self.head
     }
 }
 
@@ -646,7 +784,8 @@ enum CdpTransport {
     Pipe {
         rx: File,
         tx: Option<File>,
-        rx_buf: Vec<u8>,
+        wake: File,
+        framer: Framer,
     },
     #[cfg(not(unix))]
     WebSocket(tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>),
@@ -660,19 +799,59 @@ enum ReadFrame {
 }
 
 impl CdpTransport {
-    fn send_text(&mut self, text: &str) {
+    /// False once the engine no longer takes input.
+    fn send_text(&mut self, text: &str) -> bool {
         match self {
             #[cfg(unix)]
             CdpTransport::Pipe { tx, .. } => {
-                if let Some(f) = tx.as_mut() {
-                    let _ = f.write_all(text.as_bytes());
-                    let _ = f.write_all(&[0u8]);
-                }
+                let Some(f) = tx.as_mut() else {
+                    return false;
+                };
+                let mut framed = Vec::with_capacity(text.len() + 1);
+                framed.extend_from_slice(text.as_bytes());
+                framed.push(0);
+                f.write_all(&framed).is_ok()
             }
             #[cfg(not(unix))]
-            CdpTransport::WebSocket(ws) => {
-                let _ = ws.send(Message::Text(text.into()));
+            CdpTransport::WebSocket(ws) => match ws.send(Message::Text(text.into())) {
+                Ok(()) => true,
+                Err(tungstenite::Error::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    true
+                }
+                Err(_) => false,
+            },
+        }
+    }
+
+    /// Sleep until the engine or the UI has something for the transport thread.
+    fn wait(&mut self) {
+        match self {
+            #[cfg(unix)]
+            CdpTransport::Pipe { rx, wake, .. } => {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: rx.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+                if ready > 0 && fds[1].revents != 0 {
+                    let mut sink = [0u8; 256];
+                    while matches!(wake.read(&mut sink), Ok(n) if n > 0) {}
+                }
             }
+            // `read_next` already waits on the socket's read timeout.
+            #[cfg(not(unix))]
+            CdpTransport::WebSocket(_) => {}
         }
     }
 
@@ -692,56 +871,25 @@ impl CdpTransport {
     fn read_next(&mut self) -> ReadFrame {
         match self {
             #[cfg(unix)]
-            CdpTransport::Pipe { rx, rx_buf, .. } => {
-                if let Some(pos) = rx_buf.iter().position(|&b| b == 0) {
-                    let msg = String::from_utf8_lossy(&rx_buf[..pos]).into_owned();
-                    rx_buf.drain(..=pos);
+            CdpTransport::Pipe { rx, framer, .. } => loop {
+                if let Some(msg) = framer.next() {
                     return ReadFrame::Text(msg);
                 }
-                let mut pfd = libc::pollfd {
-                    fd: rx.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, 1) };
-                if ready < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        return ReadFrame::WouldBlock;
+                if framer.pending() > MAX_MESSAGE_BYTES {
+                    return ReadFrame::Error("oversized CDP message".into());
+                }
+                let mut tmp = [0u8; 65536];
+                match rx.read(&mut tmp) {
+                    // A message cut short by the engine's exit is dropped with it.
+                    Ok(0) => return ReadFrame::Closed,
+                    Ok(n) => framer.push(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return ReadFrame::WouldBlock
                     }
-                    return ReadFrame::Error(err.to_string());
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return ReadFrame::Error(e.to_string()),
                 }
-                if ready == 0 {
-                    return ReadFrame::WouldBlock;
-                }
-                let mut tmp = [0u8; 8192];
-                loop {
-                    match rx.read(&mut tmp) {
-                        Ok(0) => {
-                            if rx_buf.is_empty() {
-                                return ReadFrame::Closed;
-                            }
-                            break;
-                        }
-                        Ok(n) => {
-                            rx_buf.extend_from_slice(&tmp[..n]);
-                            if rx_buf.contains(&0) {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => return ReadFrame::Error(e.to_string()),
-                    }
-                }
-                if let Some(pos) = rx_buf.iter().position(|&b| b == 0) {
-                    let msg = String::from_utf8_lossy(&rx_buf[..pos]).into_owned();
-                    rx_buf.drain(..=pos);
-                    ReadFrame::Text(msg)
-                } else {
-                    ReadFrame::WouldBlock
-                }
-            }
+            },
             #[cfg(not(unix))]
             CdpTransport::WebSocket(ws) => match ws.read() {
                 Ok(Message::Text(text)) => ReadFrame::Text(text.to_string()),
@@ -769,6 +917,11 @@ fn cdp_loop(
         transport,
         next_id: 1,
         pending: HashMap::new(),
+        broken: false,
+    };
+    let engine_exited = |ev_tx: &Sender<EngineEvent>| {
+        let _ = ev_tx.send(EngineEvent::EngineExited);
+        repaint_ctx.request_repaint();
     };
     let mut known_targets: HashMap<String, bool> = HashMap::new();
 
@@ -782,7 +935,12 @@ fn cdp_loop(
 
     loop {
         // 1. Drain outbound UI requests.
-        while let Ok(req) = req_rx.try_recv() {
+        loop {
+            let req = match req_rx.try_recv() {
+                Ok(req) => req,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => CdpReq::Shutdown,
+            };
             match req {
                 CdpReq::Shutdown => {
                     wire.transport.close();
@@ -882,7 +1040,13 @@ fn cdp_loop(
             }
         }
 
+        if wire.broken {
+            engine_exited(&ev_tx);
+            return;
+        }
+
         // 2. Drain all ready incoming CDP messages before returning to outbound requests.
+        let mut idle = false;
         let mut woke_any = false;
         let mut drained = 0usize;
         while drained < 32 {
@@ -1009,11 +1173,7 @@ fn cdp_loop(
                                         wire.send(
                                             Some(sid),
                                             "Blood.attachFramebuffer",
-                                            json!({
-                                                "slotBytes": slot_bytes,
-                                                "slots": slots,
-                                                "minIntervalMs": 8,
-                                            }),
+                                            attach_framebuffer_params(slot_bytes, slots),
                                             ReplyTag::AttachFramebuffer {
                                                 session_id: sid.to_string(),
                                             },
@@ -1044,11 +1204,11 @@ fn cdp_loop(
                                         let slot_bytes = res
                                             .get("slotBytes")
                                             .and_then(|v| v.as_u64())
-                                            .unwrap_or(0) as usize;
-                                        let slots = res
-                                            .get("slots")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(2) as u32;
+                                            .unwrap_or(0)
+                                            as usize;
+                                        let slots =
+                                            res.get("slots").and_then(|v| v.as_u64()).unwrap_or(2)
+                                                as u32;
                                         let _ = ev_tx.send(EngineEvent::FramebufferAttached {
                                             session_id,
                                             path: path.to_string(),
@@ -1111,10 +1271,8 @@ fn cdp_loop(
                                             ),
                                         }
                                     };
-                                    let _ = ev_tx.send(EngineEvent::ConsoleLog {
-                                        session_id,
-                                        entry,
-                                    });
+                                    let _ =
+                                        ev_tx.send(EngineEvent::ConsoleLog { session_id, entry });
                                     woke_any = true;
                                 }
                                 ReplyTag::CopySelection => {
@@ -1144,17 +1302,26 @@ fn cdp_loop(
                     }
                     // Keep draining ready messages without starving outbound commands.
                 }
-                ReadFrame::Closed => return,
-                ReadFrame::WouldBlock => break,
+                ReadFrame::Closed => {
+                    engine_exited(&ev_tx);
+                    return;
+                }
+                ReadFrame::WouldBlock => {
+                    idle = true;
+                    break;
+                }
                 ReadFrame::Error(e) => {
                     let _ = ev_tx.send(EngineEvent::Error(format!("CDP connection closed: {e}")));
-                    repaint_ctx.request_repaint();
+                    engine_exited(&ev_tx);
                     return;
                 }
             }
         }
         if woke_any {
             repaint_ctx.request_repaint();
+        }
+        if idle {
+            wire.transport.wait();
         }
     }
 }
@@ -1163,6 +1330,8 @@ struct Wire {
     transport: CdpTransport,
     next_id: u64,
     pending: HashMap<u64, ReplyTag>,
+    /// The engine stopped taking input.
+    broken: bool,
 }
 
 impl Wire {
@@ -1176,7 +1345,9 @@ impl Wire {
         if let Some(sid) = session_id {
             obj["sessionId"] = json!(sid);
         }
-        self.transport.send_text(&obj.to_string());
+        if !self.transport.send_text(&obj.to_string()) {
+            self.broken = true;
+        }
     }
 }
 
@@ -1193,10 +1364,8 @@ fn handle_event(
                 session_id,
                 seq: p.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
                 overflow: p.get("overflow").and_then(|v| v.as_bool()).unwrap_or(false),
-                required_bytes: p
-                    .get("requiredBytes")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize,
+                required_bytes: p.get("requiredBytes").and_then(|v| v.as_u64()).unwrap_or(0)
+                    as usize,
                 offset: p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 byte_length: p.get("byteLength").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 width: p.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
@@ -1594,6 +1763,159 @@ mod tests {
         assert!(got_frame, "expected FrameReady over pipe");
         assert!(got_console_log, "expected Runtime.consoleAPICalled log");
         assert!(got_repl_result, "expected REPL eval result 42");
+    }
+
+    #[test]
+    fn framer_splits_messages_across_reads() {
+        let mut f = Framer::default();
+        f.push(b"{\"a\":");
+        assert_eq!(f.next(), None);
+        f.push(b"1}\0{\"b\":2}\0{\"c\"");
+        assert_eq!(f.next().as_deref(), Some("{\"a\":1}"));
+        assert_eq!(f.next().as_deref(), Some("{\"b\":2}"));
+        assert_eq!(f.next(), None);
+        assert_eq!(f.pending(), 4);
+        f.push(b":3}\0");
+        assert_eq!(f.next().as_deref(), Some("{\"c\":3}"));
+        assert_eq!(f.next(), None);
+        assert_eq!(f.pending(), 0);
+    }
+
+    #[test]
+    fn framer_keeps_a_long_tail_while_dropping_what_was_read() {
+        let mut f = Framer::default();
+        let big = vec![b'x'; 200_000];
+        f.push(b"first\0");
+        f.push(&big[..100_000]);
+        assert_eq!(f.next().as_deref(), Some("first"));
+        assert_eq!(f.next(), None);
+        f.push(&big[100_000..]);
+        assert_eq!(f.next(), None);
+        f.push(b"\0");
+        assert_eq!(f.next().map(|m| m.len()), Some(200_000));
+        assert_eq!(f.pending(), 0);
+    }
+
+    fn engine() -> Option<BloodClient> {
+        let bin = PathBuf::from("../../stage/bin/blood-browser");
+        if !bin.exists() {
+            eprintln!("skipped: no engine at {}", bin.display());
+            return None;
+        }
+        Some(BloodClient::launch(bin, None, egui::Context::default()).expect("launch over pipe"))
+    }
+
+    /// The first event `pick` accepts, acknowledging frames on the way.
+    fn wait_for<T>(client: &BloodClient, mut pick: impl FnMut(&EngineEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            for ev in client.drain_events() {
+                if let EngineEvent::FrameReady(f) = &ev {
+                    if !f.overflow {
+                        client.ack_framebuffer(&f.session_id, f.seq);
+                    }
+                }
+                if let Some(found) = pick(&ev) {
+                    return found;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for an engine event");
+    }
+
+    fn open_tab(client: &BloodClient, html: &str) -> (String, String) {
+        client.create_tab(
+            1,
+            format!("data:text/html,{html}"),
+            512 * 1024,
+            3,
+            320,
+            240,
+            1.0,
+            false,
+        );
+        // These arrive in no fixed order, so gather them in one pass.
+        let (mut sid, mut path, mut navigated) = (None, None, false);
+        wait_for(client, |ev| {
+            match ev {
+                EngineEvent::TabAttached { session_id, .. } => sid = Some(session_id.clone()),
+                EngineEvent::FramebufferAttached { path: p, .. } => path = Some(p.clone()),
+                EngineEvent::Navigated { url, .. } if url.starts_with("data:") => navigated = true,
+                EngineEvent::LoadingChanged { loading: false, .. } if navigated => {
+                    return sid.clone().zip(path.clone());
+                }
+                _ => {}
+            }
+            None
+        })
+    }
+
+    #[test]
+    fn dropping_the_client_lets_the_engine_remove_its_framebuffer() {
+        let Some(client) = engine() else { return };
+        let (_, path) = open_tab(&client, "<p>bye</p>");
+        assert!(std::path::Path::new(&path).exists());
+        let started = Instant::now();
+        drop(client);
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "framebuffer file left behind: {path}"
+        );
+        assert!(started.elapsed() < EXIT_GRACE, "engine had to be killed");
+    }
+
+    #[test]
+    fn engine_exit_is_reported() {
+        let Some(mut client) = engine() else { return };
+        let (_, path) = open_tab(&client, "<p>gone</p>");
+        client.child.kill().expect("kill engine");
+        wait_for(&client, |ev| {
+            matches!(ev, EngineEvent::EngineExited).then_some(())
+        });
+        // A killed engine leaves its framebuffer behind.
+        let path = std::path::Path::new(&path);
+        let _ = std::fs::remove_file(path);
+        let _ = path.parent().map(std::fs::remove_dir);
+    }
+
+    #[test]
+    fn cut_copies_the_selection_and_removes_it_from_the_field() {
+        let Some(client) = engine() else { return };
+        let (sid, _) = open_tab(
+            &client,
+            "<input id=i value='keep cut'><input id=p type=password value=secret>\
+             <script>i.focus();i.setSelectionRange(5,8)</script>",
+        );
+        let clip = |ev: &EngineEvent| match ev {
+            EngineEvent::ClipboardText { text } => Some(text.clone()),
+            _ => None,
+        };
+        let result = |ev: &EngineEvent| match ev {
+            EngineEvent::ConsoleLog { entry, .. } if entry.level == ConsoleLevel::Result => {
+                Some(entry.text.clone())
+            }
+            _ => None,
+        };
+        client.copy_selection(&sid, false);
+        assert_eq!(wait_for(&client, clip), "cut");
+        client.copy_selection(&sid, true);
+        assert_eq!(wait_for(&client, clip), "cut");
+        client.eval_console(&sid, "i.value + '|' + i.selectionStart");
+        assert_eq!(wait_for(&client, result), "keep |5");
+        // Nothing leaves a password field.
+        client.eval_console(&sid, "p.focus(); p.select(); 'ready'");
+        assert_eq!(wait_for(&client, result), "ready");
+        client.copy_selection(&sid, false);
+        client.eval_console(&sid, "'after'");
+        let mut leaked = None;
+        wait_for(&client, |ev| {
+            if let Some(text) = clip(ev) {
+                leaked = Some(text);
+            }
+            result(ev).filter(|r| r == "after")
+        });
+        assert_eq!(leaked, None);
     }
 }
 

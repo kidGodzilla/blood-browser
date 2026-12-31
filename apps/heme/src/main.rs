@@ -46,7 +46,7 @@ fn main() -> eframe::Result<()> {
                 label: Some("heme wgpu device"),
                 required_features: wgpu::Features::default(),
                 required_limits: wgpu::Limits {
-                    max_texture_dimension_2d: 8192,
+                    max_texture_dimension_2d: cdp::MAX_FRAME_EDGE,
                     ..base_limits
                 },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -167,14 +167,12 @@ impl GpuSurface {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let id = match slot {
                 Some(existing) => {
-                    rs.renderer
-                        .write()
-                        .update_egui_texture_from_wgpu_texture(
-                            &rs.device,
-                            &view,
-                            wgpu::FilterMode::Linear,
-                            existing.id,
-                        );
+                    rs.renderer.write().update_egui_texture_from_wgpu_texture(
+                        &rs.device,
+                        &view,
+                        wgpu::FilterMode::Linear,
+                        existing.id,
+                    );
                     existing.id
                 }
                 None => rs.renderer.write().register_native_texture(
@@ -223,6 +221,8 @@ struct Tab {
     loading: bool,
     crashed: bool,
     shm: Option<ShmFramebuffer>,
+    /// The engine's backing file for `shm`, removed here only if the engine dies without doing so.
+    shm_path: Option<PathBuf>,
     shm_pending: bool,
     surface: Option<GpuSurface>,
     last_sent_size: (u32, u32, u32), // (w, h, dpr_x100)
@@ -260,6 +260,11 @@ impl Tab {
 
 struct HemeApp {
     client: BloodClient,
+    binary: PathBuf,
+    data_dir: PathBuf,
+    /// The engine process exited; the next navigation or reload starts a new one.
+    engine_dead: bool,
+    window_title: String,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
@@ -295,9 +300,14 @@ impl HemeApp {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let dark_mode = cc.egui_ctx.style().visuals.dark_mode;
         let data_dir = std::env::temp_dir().join("heme-profile");
-        let client = BloodClient::launch(binary, Some(data_dir), cc.egui_ctx.clone())?;
+        let client =
+            BloodClient::launch(binary.clone(), Some(data_dir.clone()), cc.egui_ctx.clone())?;
         let mut app = Self {
             client,
+            binary,
+            data_dir,
+            engine_dead: false,
+            window_title: String::new(),
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
@@ -419,7 +429,59 @@ impl HemeApp {
         }
     }
 
+    /// Start a new engine after the old one exited, and reopen the background tabs in it.
+    /// The caller reopens the active tab. False when the engine cannot be started.
+    fn revive_engine(&mut self, ctx: &egui::Context) -> bool {
+        if !self.engine_dead {
+            return true;
+        }
+        match BloodClient::launch(
+            self.binary.clone(),
+            Some(self.data_dir.clone()),
+            ctx.clone(),
+        ) {
+            Ok(client) => self.client = client,
+            Err(e) => {
+                self.banner_error = Some(format!("Could not restart the browser engine: {e}"));
+                return false;
+            }
+        }
+        self.engine_dead = false;
+        for idx in 0..self.tabs.len() {
+            if idx != self.active {
+                let url = self.tabs[idx].url.clone();
+                self.respawn_tab(idx, url, ctx);
+            }
+        }
+        true
+    }
+
+    fn mark_engine_exited(&mut self) {
+        self.engine_dead = true;
+        self.dialog = None;
+        self.context_menu = None;
+        for tab in &mut self.tabs {
+            tab.crashed = true;
+            tab.loading = false;
+            tab.session_id.clear();
+            tab.target_id.clear();
+            tab.shm = None;
+            if let Some(path) = tab.shm_path.take() {
+                remove_orphaned_framebuffer(&path);
+            }
+            tab.shm_pending = false;
+            tab.caret = None;
+            tab.hover_url.clear();
+            tab.cursor = "default".into();
+        }
+        self.banner_error =
+            Some("The browser engine stopped — press Reload or enter a URL to restart it.".into());
+    }
+
     fn navigate_active(&mut self, target: String, ctx: &egui::Context) {
+        if !self.revive_engine(ctx) {
+            return;
+        }
         self.banner_error = None;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
@@ -434,6 +496,9 @@ impl HemeApp {
     }
 
     fn reload_active(&mut self, ctx: &egui::Context) {
+        if !self.revive_engine(ctx) {
+            return;
+        }
         self.banner_error = None;
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -459,6 +524,11 @@ impl HemeApp {
     }
 
     fn open_new_tab(&mut self, url: String, w: u32, h: u32, dpr: f32) {
+        if self.engine_dead {
+            self.banner_error =
+                Some("The browser engine stopped — press Reload to restart it first.".into());
+            return;
+        }
         if !self.tabs.is_empty() {
             let old = self.active;
             self.detach_tab_shm(old);
@@ -485,6 +555,7 @@ impl HemeApp {
             loading: true,
             crashed: false,
             shm: None,
+            shm_path: None,
             shm_pending: true,
             surface: None,
             last_sent_size: (w, h, (dpr * 100.0).round() as u32),
@@ -538,6 +609,7 @@ impl HemeApp {
             loading: true,
             crashed: false,
             shm: None,
+            shm_path: None,
             shm_pending: true,
             surface: None,
             last_sent_size: (w, h, (dpr * 100.0).round() as u32),
@@ -571,6 +643,13 @@ impl HemeApp {
             return;
         }
         let tab = self.tabs.remove(index);
+        if self
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.session_id == tab.session_id)
+        {
+            self.dialog = None;
+        }
         if let (Some(surf), Some(rs)) = (tab.surface, rs) {
             rs.renderer.write().free_texture(&surf.id);
         }
@@ -579,6 +658,11 @@ impl HemeApp {
         }
         if self.tabs.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if index < self.active {
+            // The active tab moved one place left; it keeps its framebuffer.
+            self.active -= 1;
             return;
         }
         if self.active >= self.tabs.len() {
@@ -636,7 +720,10 @@ impl HemeApp {
                             tab.shm = None;
                         } else {
                             match ShmFramebuffer::open_read_only(&path, slots, slot_bytes) {
-                                Ok(shm) => tab.shm = Some(shm),
+                                Ok(shm) => {
+                                    tab.shm = Some(shm);
+                                    tab.shm_path = Some(PathBuf::from(&path));
+                                }
                                 Err(e) => self.banner_error = Some(e),
                             }
                         }
@@ -699,6 +786,13 @@ impl HemeApp {
                     session_id,
                     retry_url,
                 } => {
+                    if self
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|d| d.session_id == session_id)
+                    {
+                        self.dialog = None;
+                    }
                     if let Some(idx) = self.tabs.iter().position(|t| t.session_id == session_id) {
                         if let Some(url) = retry_url {
                             self.respawn_tab(idx, url, ctx);
@@ -777,8 +871,17 @@ impl HemeApp {
                         if let (Some(surf), Some(rs)) = (removed.surface, rs) {
                             rs.renderer.write().free_texture(&surf.id);
                         }
+                        if self
+                            .dialog
+                            .as_ref()
+                            .is_some_and(|d| d.session_id == removed.session_id)
+                        {
+                            self.dialog = None;
+                        }
                         if self.tabs.is_empty() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else if idx < self.active {
+                            self.active -= 1;
                         } else {
                             if self.active >= self.tabs.len() {
                                 self.active = self.tabs.len() - 1;
@@ -788,6 +891,7 @@ impl HemeApp {
                         }
                     }
                 }
+                EngineEvent::EngineExited => self.mark_engine_exited(),
                 EngineEvent::Error(msg) => {
                     self.banner_error = Some(msg);
                 }
@@ -795,11 +899,7 @@ impl HemeApp {
         }
     }
 
-    fn handle_frame_ready(
-        &mut self,
-        rs: Option<&eframe::egui_wgpu::RenderState>,
-        f: FrameReady,
-    ) {
+    fn handle_frame_ready(&mut self, rs: Option<&eframe::egui_wgpu::RenderState>, f: FrameReady) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.session_id == f.session_id) else {
             return;
         };
@@ -831,15 +931,22 @@ impl HemeApp {
         }
         tab.caret = f.caret;
 
+        // A texture past the device limit is a fatal wgpu validation error.
+        let rs = rs.filter(|rs| {
+            let max_edge = rs.device.limits().max_texture_dimension_2d as usize;
+            f.width <= max_edge && f.height <= max_edge
+        });
         if let (Some(rs), Some(bytes)) = (
             rs,
             shm.frame_slice(f.offset, f.byte_length, f.width, f.height),
         ) {
             if let Some(cr) = f.caret {
                 let dpr = f.device_scale_factor.max(1.0);
-                let px = ((cr.x * dpr).round() as isize).clamp(0, f.width.saturating_sub(1) as isize) as usize;
+                let px = ((cr.x * dpr).round() as isize)
+                    .clamp(0, f.width.saturating_sub(1) as isize) as usize;
                 let py = (((cr.y + cr.h * 0.5) * dpr).round() as isize)
-                    .clamp(0, f.height.saturating_sub(1) as isize) as usize;
+                    .clamp(0, f.height.saturating_sub(1) as isize)
+                    as usize;
                 let off = (py * f.width + px) * 4;
                 if off + 2 < bytes.len() {
                     let luma = (bytes[off] as u32 * 299
@@ -849,13 +956,7 @@ impl HemeApp {
                     tab.caret_dark = luma > 128;
                 }
             }
-            GpuSurface::upload(
-                &mut tab.surface,
-                rs,
-                f.width as u32,
-                f.height as u32,
-                bytes,
-            );
+            GpuSurface::upload(&mut tab.surface, rs, f.width as u32, f.height as u32, bytes);
             let now = Instant::now();
             tab.frame_times.push_back(now);
             while let Some(&front) = tab.frame_times.front() {
@@ -884,8 +985,6 @@ impl HemeApp {
         let mut reload = false;
         let mut back = false;
         let mut forward = false;
-        let mut copy = false;
-        let mut paste = false;
         let mut switch_digit: Option<usize> = None;
         let mut toggle_console = false;
 
@@ -945,12 +1044,6 @@ impl HemeApp {
                     }
                 }
             }
-            if self.viewport_focused && cmd && i.consume_key(Modifiers::COMMAND, Key::C) {
-                copy = true;
-            }
-            if self.viewport_focused && cmd && i.consume_key(Modifiers::COMMAND, Key::V) {
-                paste = true;
-            }
         });
 
         if toggle_console {
@@ -993,16 +1086,6 @@ impl HemeApp {
                 }
                 if forward {
                     self.client.go_forward(&tab.session_id);
-                }
-                if copy {
-                    self.client.copy_selection(&tab.session_id);
-                }
-                if paste {
-                    if let Some(cb) = &mut self.clipboard {
-                        if let Ok(text) = cb.get_text() {
-                            self.client.insert_text(&tab.session_id, &text);
-                        }
-                    }
                 }
             }
         }
@@ -1059,16 +1142,7 @@ impl HemeApp {
             } else if *left {
                 *left = false;
                 *last = None;
-                client.dispatch_mouse(
-                    session_id,
-                    "mouseMoved",
-                    -1.0,
-                    -1.0,
-                    "none",
-                    0,
-                    0,
-                    cdp_mods,
-                );
+                client.dispatch_mouse(session_id, "mouseMoved", -1.0, -1.0, "none", 0, 0, cdp_mods);
             }
         };
 
@@ -1190,6 +1264,16 @@ impl HemeApp {
                         self.client.insert_text(session_id, &text);
                     }
                 }
+                // The windowing layer turns Cmd/Ctrl+C, X and V into these; no key event follows.
+                Event::Copy if self.viewport_focused && self.dialog.is_none() => {
+                    self.client.copy_selection(session_id, false);
+                }
+                Event::Cut if self.viewport_focused && self.dialog.is_none() => {
+                    self.client.copy_selection(session_id, true);
+                }
+                Event::Paste(text) if self.viewport_focused && self.dialog.is_none() => {
+                    self.client.insert_text(session_id, &text);
+                }
                 Event::Key {
                     key,
                     pressed,
@@ -1204,7 +1288,11 @@ impl HemeApp {
                     if let Some((k_name, code, vk, is_special)) = map_key(key) {
                         if is_special || modifiers.ctrl || modifiers.command || modifiers.alt {
                             let kind = if pressed { "rawKeyDown" } else { "keyUp" };
-                            let text = if pressed && key == Key::Enter { "\r" } else { "" };
+                            let text = if pressed && key == Key::Enter {
+                                "\r"
+                            } else {
+                                ""
+                            };
                             self.client.dispatch_key(
                                 session_id,
                                 if pressed && !text.is_empty() {
@@ -1255,8 +1343,12 @@ impl eframe::App for HemeApp {
         }
 
         // Update OS window title to match active tab.
+        // A viewport command forces a repaint, so send the title only when it changes.
         let win_title = format!("{} — Heme", self.tabs[self.active].label());
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(win_title));
+        if win_title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(win_title.clone()));
+            self.window_title = win_title;
+        }
 
         // Keep palette synchronized with live OS theme.
         self.dark_mode = ctx.style().visuals.dark_mode;
@@ -1710,7 +1802,9 @@ impl eframe::App for HemeApp {
                             );
                         }
                         let wait_ms = 530 - (elapsed_ms % 530) as u64;
-                        ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms.max(16)));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(
+                            wait_ms.max(16),
+                        ));
                     }
                 }
 
@@ -1839,7 +1933,7 @@ impl eframe::App for HemeApp {
                 self.reload_active(ctx);
             }
             if do_copy && !active_sid.is_empty() {
-                self.client.copy_selection(&active_sid);
+                self.client.copy_selection(&active_sid, false);
             }
             if do_console {
                 self.show_console = !self.show_console;
@@ -1879,6 +1973,21 @@ impl eframe::App for HemeApp {
                     .handle_js_dialog(&dialog.session_id, accept, prompt.as_deref());
                 self.dialog = None;
             }
+        }
+    }
+}
+
+/// A killed engine cannot remove its framebuffer file, which is tens of megabytes per tab.
+fn remove_orphaned_framebuffer(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        let owned = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("blood-fb-"));
+        if owned {
+            // Fails, as it should, while other tabs' files remain.
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -2169,7 +2278,8 @@ fn draw_tab_item(
             })
             .collect();
         painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, pal.accent)));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
     } else if is_active {
         painter.circle_filled(dot_center, 3.0, pal.accent);
     } else {
@@ -2211,8 +2321,14 @@ fn draw_tab_item(
         let c = close_rect.center();
         let d = 3.2_f32;
         let x_stroke = Stroke::new(1.35_f32, x_color);
-        painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], x_stroke);
-        painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], x_stroke);
+        painter.line_segment(
+            [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+            x_stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+            x_stroke,
+        );
     }
 
     if resp.middle_clicked() {
@@ -2292,9 +2408,9 @@ fn scale_pill_button(ui: &mut egui::Ui, pal: &ChromePalette, hidpi: bool) -> boo
 
 fn draw_metrics_pill(ui: &mut egui::Ui, pal: &ChromePalette, fps: f32, rss_mb: f32) {
     let text = format!("{fps:.0} fps · {rss_mb:.0} MB");
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text, egui::FontId::proportional(11.0), pal.text_muted);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text, egui::FontId::proportional(11.0), pal.text_muted);
     let size = Vec2::new((galley.size().x + 14.0).max(96.0), 20.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -2358,16 +2474,30 @@ fn console_toggle_button(
     let c = rect.center();
     let s = Stroke::new(1.5_f32, fg);
     // Crisp `>_` console glyph.
-    painter.line_segment([Pos2::new(c.x - 5.5, c.y - 3.5), Pos2::new(c.x - 1.5, c.y)], s);
-    painter.line_segment([Pos2::new(c.x - 5.5, c.y + 3.5), Pos2::new(c.x - 1.5, c.y)], s);
     painter.line_segment(
-        [Pos2::new(c.x + 0.5, c.y + 3.5), Pos2::new(c.x + 5.5, c.y + 3.5)],
+        [Pos2::new(c.x - 5.5, c.y - 3.5), Pos2::new(c.x - 1.5, c.y)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - 5.5, c.y + 3.5), Pos2::new(c.x - 1.5, c.y)],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + 0.5, c.y + 3.5),
+            Pos2::new(c.x + 5.5, c.y + 3.5),
+        ],
         s,
     );
     if has_errors {
-        painter.circle_filled(Pos2::new(rect.max.x - 5.0, rect.min.y + 5.0), 3.0, pal.accent);
+        painter.circle_filled(
+            Pos2::new(rect.max.x - 5.0, rect.min.y + 5.0),
+            3.0,
+            pal.accent,
+        );
     }
-    resp.on_hover_text("Toggle Console (Cmd+Option+I)").clicked()
+    resp.on_hover_text("Toggle Console (Cmd+Option+I)")
+        .clicked()
 }
 
 fn context_menu_item(ui: &mut egui::Ui, pal: &ChromePalette, label: &str) -> bool {
@@ -2411,7 +2541,10 @@ fn nav_icon_button(ui: &mut egui::Ui, pal: &ChromePalette, icon: NavIcon, toolti
     let c = rect.center();
     match icon {
         NavIcon::Back => {
-            painter.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x - 4.5, c.y)], stroke);
+            painter.line_segment(
+                [Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x - 4.5, c.y)],
+                stroke,
+            );
             painter.line_segment(
                 [Pos2::new(c.x - 0.5, c.y - 4.5), Pos2::new(c.x - 5.0, c.y)],
                 stroke,
@@ -2422,7 +2555,10 @@ fn nav_icon_button(ui: &mut egui::Ui, pal: &ChromePalette, icon: NavIcon, toolti
             );
         }
         NavIcon::Forward => {
-            painter.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 4.5, c.y)], stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 4.5, c.y)],
+                stroke,
+            );
             painter.line_segment(
                 [Pos2::new(c.x + 0.5, c.y - 4.5), Pos2::new(c.x + 5.0, c.y)],
                 stroke,
@@ -2451,8 +2587,14 @@ fn nav_icon_button(ui: &mut egui::Ui, pal: &ChromePalette, icon: NavIcon, toolti
         NavIcon::Loading => {
             let d = 4.2_f32;
             let s = Stroke::new(1.7_f32, pal.accent);
-            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], s);
-            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                s,
+            );
         }
     }
     resp.on_hover_text(tooltip).clicked()
