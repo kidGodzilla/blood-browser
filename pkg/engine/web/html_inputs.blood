@@ -177,7 +177,7 @@ priv fn html_units(s: str) -> u32 {
 
 priv fn field_set(mut h: Host, n: base.NodeId, move v: str, changed: bool) {
     let i = field_ix(mut h, n)
-    if changed {
+    if changed || h.html_api.data[i].typed != "" {
         let end = html_units(v)
         h.html_api.data[i].start = end
         h.html_api.data[i].end = end
@@ -187,6 +187,7 @@ priv fn field_set(mut h: Host, n: base.NodeId, move v: str, changed: bool) {
     h.html_api.data[i].dirty = true
     h.html_api.data[i].user_edited = false
     h.html_api.data[i].bad_input = false
+    h.html_api.data[i].typed = ""
     h.html_api.data[i].value = move v
 }
 
@@ -280,12 +281,12 @@ pub fn HTMLInputElement_set_checked(mut d: dom.Document, this: base.NodeId, valu
     html_flag(mut d, this, dom.F_CHECKED, value)
 }
 pub fn HTMLInputElement_indeterminate(rt: js.Runtime, this: base.NodeId) -> bool {
-    if rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) { return rt.host.html_api.data[i.to_owned()].indeterminate }
-    false
+    rt.host.doc.mixed.contains(this.ix)
 }
 pub fn HTMLInputElement_set_indeterminate(mut rt: js.Runtime, this: base.NodeId, value: bool) {
-    let i = field_ix(mut rt.host, this)
-    rt.host.html_api.data[i].indeterminate = value
+    if rt.host.doc.mixed.contains(this.ix) == value { return }
+    if value { let _ = rt.host.doc.mixed.insert(this.ix) } else { let _ = rt.host.doc.mixed.remove(this.ix) }
+    rt.host.doc.note_state(this)
 }
 
 priv fn input_files(rt: js.Runtime, n: base.NodeId) -> Handle {
@@ -373,7 +374,7 @@ priv fn picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
 pub fn HTMLInputElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
 pub fn HTMLSelectElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
 
-/// Checked and selected bits are copied by Document.clone_one. Only copy the
+/// Checked, selected and indeterminate states are copied by Document.clone_one. Only copy the
 /// HTML dirty value, never event state, pending callbacks or selection ranges.
 priv fn html_clone_values(mut h: Host, from: base.NodeId, to: base.NodeId, deep: bool) {
     if h.html_api.fields.is_empty() { return }
@@ -383,10 +384,6 @@ priv fn html_clone_values(mut h: Host, from: base.NodeId, to: base.NodeId, deep:
         let t: view str = html_tag(h.doc, a)
         if (t is "input" | "textarea") && h.html_api.fields.get_view(html_key(h, a)) is .Some(ix) {
             let old = ix.to_owned()
-            if h.html_api.data[old].indeterminate {
-                let i = field_ix(mut h, b)
-                h.html_api.data[i].indeterminate = true
-            }
             if h.html_api.data[old].dirty {
                 let v = h.html_api.data[old].value.clone()
                 field_set(mut h, b, move v, false)

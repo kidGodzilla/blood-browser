@@ -997,6 +997,14 @@ priv fn put_line_start(mut w: Out, s: [u8], from: u64, to: u64) -> u64 {
     from
 }
 
+/// `## Order #` reads as a heading that says `Order`: number signs of its own at the end, after a space, need an escape.
+/// Only for a heading that has been written.
+priv fn keep_last_hashes(mut w: Out) {
+    let at = w.out.len()
+    while at > w.line_at && w.out.byte(at - 1) == '#' { at -= 1 }
+    if at < w.out.len() && (at == w.line_at || w.out.byte(at - 1) == ' ') { insert_at(mut w.out, at, "\\") }
+}
+
 /// A `<br>`. Two in a row end the paragraph.
 priv fn hard_break(mut w: Out) {
     if !w.mid || w.glue == w.out.len() { return }

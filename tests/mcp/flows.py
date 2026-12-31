@@ -16,6 +16,7 @@ HTML="""<!doctype html><meta charset=utf-8><title>Fixture</title>
 <button>Sign in</button></form>
 <select id=size><option value=s>Small</option><option value=l>Large</option></select>
 <input type=checkbox id=agree>
+<input type=date id=day><input type=range id=size-cm>
 <button id=add onclick="document.querySelector('#basket').textContent='Cart: '+document.querySelector('#size').value">Add</button><div id=basket></div>
 <input type=file id=file>
 <a id=download href="/file" download="receipt.txt">Receipt</a>
@@ -67,6 +68,10 @@ async def run(base,directory,mode):
             if tool=='screenshot' and not fail:assert base64.b64decode(r.content[1].data).startswith(b'\x89PNG')
             return t
         await call('goto',url='file:///etc/hosts',fail=True)
+        # Nothing may lay the page out between opening it and the first lookup by name.
+        for role,name in (('textbox','User'),('button','Add'),('link','Catalog')):
+            await call('goto',url=base+'/')
+            assert f'{role} "{name}"' in await call('find',role=role,name=name)
         await call('goto',url=base+'/')
         await call('fill',selector='#pw',value='not-a-credential',fail=True)
         text=await call('markdown')
@@ -80,12 +85,18 @@ async def run(base,directory,mode):
         assert 'Sign in' in await call('forms')
         tree=await call('tree')
         assert 'Frame' in tree and 'Shadow' in tree
+        assert 'heading "Local shop" level=1\n' in tree
+        assert re.search(r'checkbox "" id="agree" type="checkbox" checked=false\n',tree)
         elements=await call('elements')
         ref=re.search(r'(e\d+) button "Add"',elements)[1]
         assert ref in await call('find',selector='#add')
         await call('hover',ref=ref)
         await call('check',selector='#agree')
         await call('select',selector='#size',value='l')
+        await call('fill',selector='#day',value='2027-01-15')
+        await call('fill',selector='#day',value='15/01/2027',fail=True)
+        await call('fill',selector='#size-cm',value='30')
+        assert '2027-01-15 30' in await call('evaluate',expression="document.querySelector('#day').value+' '+document.querySelector('#size-cm').value")
         await call('click',ref=ref)
         await call('wait',text='Cart: l',timeoutMs=1200)
         assert 'true' in await call('evaluate',expression="document.querySelector('#agree').checked")

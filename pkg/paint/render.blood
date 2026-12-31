@@ -5,8 +5,6 @@ namespace paint
 pub struct Cache {
     /// Selected byte interval for each text node; refreshed by the page before painting.
     pub selection: Map<u32,(u32,u32)> = Map.new()
-    /// Reusable pixel surface across frames to avoid repeated multi-MB mmap/page-fault cycles.
-    pub spare_px: Vec<u8> = []
     priv glyphs: Glyphs
     priv strikes: Map<GlyphKey,Strike> = Map.new()
     priv strike_bytes: u64 = 0
@@ -30,6 +28,12 @@ pub fn Cache.forget_scene(mut c: Cache) {
     c.cached_scene = .None
     c.scene_armed = false
 }
+
+/// Hand back a finished frame's pixels so the next render reuses the allocation.
+pub fn Cache.keep_spare(mut c: Cache, move px: Vec<u8>) { c.glyphs.spare_px = move px }
+
+/// Release the reusable pixel surface.
+pub fn Cache.drop_spare(mut c: Cache) { c.glyphs.spare_px = [] }
 
 /// Documents share a cache, and animations restyle without a new version.
 /// Opts `c` into Scene reuse; direct `render_with` callers without layout/style
@@ -138,7 +142,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     // Reuse a cached pixel surface when available to avoid multi-MB mmap/page-fault churn.
     let white = o.backdrop == base.WHITE
     let need = w.to_u64() * h.to_u64() * 4
-    let px = std.mem.take(mut cache.spare_px)
+    let px = std.mem.take(mut cache.glyphs.spare_px)
     px.clear()
     px.resize_u8(need, if white { 255 } else { 0 })
     let canvas = raster.Canvas.over(raster.Bitmap { w, h, px: move px })

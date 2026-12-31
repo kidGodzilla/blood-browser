@@ -18,6 +18,12 @@ pub enum Task {
     Predicate(str)
     Network(BoundEvent)
     HtmlResources
+    /// Outermost `<svg>` elements of a document that has loaded: parser_events.blood.
+    Drawings(Vec<base.NodeId>)
+    /// The parser made slots: their first nodes are a change.
+    Slots
+    /// The page has loaded: a field with `autofocus` needn't wait for the next frame.
+    Autofocus
     Print
     /// Another entry of the same document's history.
     Traverse { url: str, state: Option<WireGraph> }
@@ -25,13 +31,13 @@ pub enum Task {
     AskTravel { url: str, slot: u64, same: bool }
     /// The document goes, or is asked whether it may: win_unload.blood.
     Unload { ask: bool }
-    ScriptUrl(str)
+    ScriptUrl((str, NavigationSource))
 }
 
 @derive(Copy, Eq, Show)
 pub enum Callback {
     Microtask, Timer, Animation, Idle
-    Abort, Rejection, Handled, Transfer, Details, ScriptFailure
+    Abort, Rejection, Handled, Transfer, Details, ScriptFailure, ImportAgain
     Timed
     WebData, Service
     Platform, DatabaseCommit
@@ -100,8 +106,8 @@ priv const FRAME_NS: u64 = 16_666_667
 /// stamp: only a page that already draws has to wait for the next, and one that is still being parsed.
 priv fn frame_slot(h: Host, t: u64) -> u64 {
     let epoch = h.scheduler.epoch
-    let tick = t - t.saturating_sub(epoch) % FRAME_NS
-    if h.view.phase is .Loading || h.scheduler.ticks.lookup(h.at) is .Some(last) && last >= tick { return tick + FRAME_NS }
+    let tick = t - t.saturating_sub(epoch) % h.o.frame_ns
+    if h.view.phase is .Loading || h.scheduler.ticks.lookup(h.at) is .Some(last) && last >= tick { return tick + h.o.frame_ns }
     // A newly navigated child can start partway through a page tick. Its first
     // callbacks still share a deadline, just after its own performance origin.
     std.num.max(tick, std.num.max(epoch, performance_epoch(h)) + 1)
@@ -121,7 +127,7 @@ pub fn Host.schedule(mut h: Host, kind: Callback, handle: u32, delay_ms: u32, re
     let at = match kind {
         // Requests in one task cannot be separated by a rendering
         // opportunity, even if a slow script spans a vsync boundary.
-        .Animation if turn != 0 && !h.hurry => turn + FRAME_NS
+        .Animation if turn != 0 && !h.hurry => turn + h.o.frame_ns
         // A callback may request the next frame after doing more than a frame of work.
         // Keep the deadline of the next tick. The pump coalesces missed ticks.
         .Animation if !h.hurry && h.scheduler.frame_due != 0 && h.scheduler.frame_doc == h.at => h.scheduler.frame_due
@@ -156,6 +162,7 @@ pub fn reset_page(mut p: Page) {
     p.host.bindings = Bindings {}
     p.host.dom = DomState {}
     p.host.reset()
+    renew_jit(mut p.host)
 }
 
 /// Lend the page's state to heap `ix`, which keeps what belongs to itself.
@@ -194,7 +201,7 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
         p.host.cssom.at_rest = false
         p.host.cssom.motion_dirty = true
     }
-    if p.host.unsettled && !(task is .Evaluate(_) | .Awaited) { return false }
+    if p.host.unsettled && !(task is .Evaluate(_) | .Awaited | .Predicate(_)) { return false }
     // With scripts off, page code never runs, but the caller's own may: input handling, evaluate and wait conditions.
     let asked = task is .Input(_) | .Evaluate(_) | .Awaited | .Predicate(_)
     if (p.host.view.sandbox_scripts || !p.host.o.scripts) && !asked && !(p.host.tools.on && task is .None) { return false }
@@ -299,11 +306,12 @@ priv fn fire(mut p: Page, name: str, target: base.NodeId) {
     if !p.host.o.scripts || (target.is_some() && target.ix >= p.host.doc.nodes.len()) { return }
     // An onload or onerror attribute may itself be the first code on a page.
     if p.host.view.scripts.realm == NO_SLOT {
-        let .Some(attr) = p.host.doc.atoms.find("on$name") else { return }
+        let attr = p.host.doc.atoms.find("on$name") ?? base.NO_ATOM
         let n = target
         if n.is_none() { n = p.host.doc.find(p.host.doc.root, base.atom.BODY) }
         if n.is_none() { n = p.host.doc.find(p.host.doc.root, base.atom.FRAMESET) }
-        if n.is_none() || !p.host.doc.has_attr(n, attr) { return }
+        let moves = target.is_none() && name == "load" && hears_motion(p.host.doc)
+        if !moves && (n.is_none() || !p.host.doc.has_attr(n, attr)) { return }
     }
     let _ = dispatch(mut p, .Event { name: base.own(name), target })
 }
@@ -364,16 +372,23 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     if a.kind is .Animation {
         let edge = std.num.min(t, limit.saturating_sub(1))
         let epoch = p.host.scheduler.epoch
-        let tick = edge - edge.saturating_sub(epoch) % FRAME_NS
+        let tick = edge - edge.saturating_sub(epoch) % p.host.o.frame_ns
         // A throttled observer frame can fall between ticks. Keep the
         // next callback on the document's existing refresh grid.
-        next_refresh = tick + FRAME_NS
+        next_refresh = tick + p.host.o.frame_ns
         // A frame consumes its document's tick in both wall-clock and virtual-time
         // modes. Otherwise observer work rescheduled while advancing can reuse an
         // already elapsed tick forever.
         p.host.scheduler.ticks.insert(a.doc, tick)
         // The first tick is the moment the document began, and many scripts take a time stamp of 0 for none.
         stamp = if p.host.hurry { a.at } else { std.num.max(a.at, if tick <= epoch { edge } else { tick }) }
+    }
+    if a.kind is .Details && p.host.view.scripts.realm == NO_SLOT && p.host.doc.atoms.find("ontoggle").is_none() {
+        // Nothing on this page could listen: don't start its scripts for that.
+        let done = a.handle
+        p.host.view.scripts.unfolded.retain { x => x != done }
+        p.host.enter(back)
+        return 0
     }
     let kind = a.kind
     let a_doc = a.doc
@@ -473,8 +488,9 @@ pub fn Page.evaluate(mut p: Page, source: str) -> str fails { ScriptError } {
 
 priv fn wait_function(mut p: Page, source: str, until: u64) fails { LoadError } {
     loop {
-        if settle_limit(mut p.host, false) { return }
+        // The caller can still inspect the final document after callbacks stop.
         if dispatch(mut p, .Predicate(base.own(source))) { return }
+        if settle_limit(mut p.host, false) { fail late("the function to return a truthy value") }
         let t = now()
         if t >= until { fail late("the function to return a truthy value") }
         let _ = p.pump(settle_wake(p.host, std.num.min(until, t + FRAME_NS)))

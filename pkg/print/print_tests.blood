@@ -49,3 +49,86 @@ test "conic and variable alpha gradients use the sampled primitive path" {
     assert needs_pixels(gradient)
     assert varying_alpha([raster.Stop { at:0.0,color:base.TRANSPARENT },raster.Stop { at:1.0,color:base.BLACK }])
 }
+
+test "a further page does not prepare the whole document for painting again" {
+    let d = html.parse(std.bytes.of_str("<body>${"<div style='height:20px'></div>".repeat(2000)}"),html.Options {})
+    let paper = Paper {}
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media { print:true })
+    let st = e.style_all(mut d)
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:paper.viewport() })
+    let used: Vec<u64> = []
+    for ranges in ["1",""] {
+        let before = std.perf.heap_bytes()
+        let bytes = pdf(mut t,d,mut st,mut db,paint.Images.new(),Options { paper,title:"",ranges:ranges.clone() })?
+        used.push(std.perf.heap_bytes()-before)
+        assert std.text.from_utf8_lossy(bytes).contains(if ranges == "" { "/Count 4" } else { "/Count 1 " })
+    }
+    let further = used[1]-used[0]
+    assert further < 1_000_000
+}
+
+test "PDF Catalog emits HTML language only when present" {
+    for language in [" en-CA ", "", "   ", "en--US", "en) /Names"] {
+        let d = dom.Document.new()
+        let html = d.create_element("html")
+        if !language.is_empty() { d.set_attr(html,base.atom.LANG,language) }
+        d.append(d.root,html)
+        let paper = Paper {}
+        let size = paper.viewport()
+        let t = layout.Tree {
+            boxes:[layout.LBox { kind:.Viewport,style:0,w:size.w,h:size.h }],lines:[],frags:[],runs:[]
+            text:std.bytes.Bytes.new(),of_node:[layout.NONE,layout.NONE],viewport:size,page:size,version:0
+        }
+        let st = css.Styles { of_node:[layout.NONE,layout.NONE],pool:[],texts:[],pseudos:Map.new(),exprs:[],strings:[],version:0 }
+        let db = fonts.FontDb.new()
+        let bytes = pdf(mut t,d,mut st,mut db,paint.Images.new(),Options { paper,title:"" })?
+        let text = std.text.from_utf8_lossy(bytes)
+        assert text.contains("/Type /Catalog")
+        if language == " en-CA " { assert text.contains("/Lang <FEFF0065006E002D00430041>") }
+        else { assert !text.contains("/Lang") }
+    }
+}
+
+priv fn decoded_image_stream(w: Writer, id: u64) -> Vec<u8> {
+    let b = w.data.view_of()
+    let start = w.offsets[id]
+    let end = if id + 1 < w.offsets.len() { w.offsets[id + 1] } else { b.len() }
+    let marker = b"\nstream\n"
+    let suffix = b"\nendstream\nendobj\n"
+    for i in start..end - marker.len() {
+        if std.bytes.eq(b[i..i + marker.len()], marker) {
+            let opts = std.compress.deflate.Options { max_out: 4096, max_blocks: 64 }
+            return std.compress.deflate.inflate_zlib(b[i + marker.len()..end - suffix.len()], opts) ?? []
+        }
+    }
+    []
+}
+
+test "PDF image streams preserve RGB and the alpha mask across vector tails" {
+    for n in [1u32, 5, 6, 7, 8, 9, 15, 16, 17] {
+        for partial in [n, 0, n - 1] {
+            let bm = raster.Bitmap.new(n, 1)
+            let rgb: Vec<u8> = []
+            let mask: Vec<u8> = []
+            for i in 0u32..n {
+                let a: u32 = if i == partial { 137 } else { 255 }
+                mask.push(a.to_u8())
+                bm.px[i * 4 + 3] = a.to_u8()
+                for k in 0u32..3 {
+                    let v = (i * 13 + k * 53) % (a + 1)
+                    bm.px[i * 4 + k] = v.to_u8()
+                    rgb.push(((v * 255 + a / 2) / a).to_u8())
+                }
+            }
+            let w = writer()
+            let id = pixels(mut w, bm)
+            if partial == n { assert id == 1 }
+            else {
+                assert id == 2
+                assert decoded_image_stream(w, 1) == mask
+            }
+            assert decoded_image_stream(w, id) == rgb
+        }
+    }
+}

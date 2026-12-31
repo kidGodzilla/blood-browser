@@ -238,7 +238,11 @@ priv fn element_in(mut c: Cdp, mut rt: js.Runtime, f: u32, n: base.NodeId, parts
             let list = css.parse_selector(":disabled") ?? fail bad_selector()
             "${!css.matches(rt.host.doc, n, list)}"
         }
-        "selected" => "${(tag == "option" && web.HTMLOptionElement_selected(rt.host.doc, n)) || (tag == "input" && web.HTMLInputElement_checked(rt.host.doc, n))}"
+        "selected" => {
+            // An input keeps its checkedness when its type becomes one that can't show it.
+            let box = tag == "input" && lower_ascii(attr_text(rt.host.doc, n, "type")) is "checkbox" | "radio"
+            "${(tag == "option" && web.HTMLOptionElement_selected(rt.host.doc, n)) || (box && web.HTMLInputElement_checked(rt.host.doc, n))}"
+        }
         "displayed" => "${!unseen(rt.host, n) && not_hidden(rt.host, n) && !web.node_boxes(mut rt.host, n).is_empty()}"
         _ => fail wd_error("unknown command", action)
     }

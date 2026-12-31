@@ -22,6 +22,8 @@ pub struct IDBDatabase {
     priv stores: Vec<IdbStore> = []
     priv upgrade: js.Value = js.NULL
     priv closed: bool = false
+    priv image_chain: u64 = 0
+    priv image_revision: u64 = 0
 }
 
 priv struct IdbStore {
@@ -42,6 +44,7 @@ pub struct IDBTransaction {
     priv queue: Vec<js.Value> = []
     priv turn: u64 = 0
     priv cloning: bool = false
+    priv changed: bool = false
     priv restored: bool = false
     priv database: js.Value = js.NULL
     priv db: u32 = 0
@@ -184,6 +187,7 @@ priv fn open_idb(mut rt: js.Runtime, request: js.Value) {
     let version = rt.host.slots.idb_request.at[i].version
     if rt.host.platform.realm.databases.lookup(name) is .Some(root) {
         let db = unwrap(rt,rt.rooted(root)).ix
+        refresh_database(mut rt, db)
         if !rt.host.slots.idb_database.at[db].transactions.is_empty() &&
             (rt.host.slots.idb_request.at[i].deleting || version > rt.host.slots.idb_database.at[db].version ||
              rt.host.slots.idb_database.at[db].upgrade.is_object()) {
@@ -259,7 +263,10 @@ priv fn finish_transaction(mut rt: js.Runtime, tx: js.Value) {
             }
         }
     }
-    if !abort && rt.host.slots.idb_transaction.at[i].mode != "readonly" { publish_database(mut rt, db, false) }
+    // A readwrite transaction may only read, or have all writes fail with
+    // canceled errors. Publishing its unchanged replica can overwrite a
+    // newer image committed by another realm. Upgrades also change metadata.
+    if !abort && (rt.host.slots.idb_transaction.at[i].changed || rt.host.slots.idb_transaction.at[i].mode == "versionchange") { publish_database(mut rt, db, false) }
     if open.is_object() { rt.host.slots.idb_database.at[db].upgrade = js.NULL }
     unlock_idb(mut rt,db,tx)
     let _ = idb_fire(mut rt, tx, if abort { "abort" } else { "complete" })
@@ -339,6 +346,7 @@ pub fn IDBDatabase_transaction(mut rt: js.Runtime, this: Handle, stores: js.Valu
         for item in items { names.push(rt.to_text(item)?) }
     } else { names.push(rt.to_text(stores)?) }
     if names.is_empty() { fail win_error(mut rt, "InvalidAccessError", "Empty transaction scope") }
+    refresh_database(mut rt, this.ix)
     let db: view IDBDatabase = rt.host.slots.idb_database.at[this.ix]
     if db.closed || db.upgrade.is_object() { fail win_error(mut rt, "InvalidStateError", "Database is not ready") }
     let available = store_names(db)

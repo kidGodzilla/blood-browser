@@ -124,6 +124,161 @@ priv fn measure_label_width(mut db: fonts.FontDb, ts: css.TextStyle, line: str) 
     width
 }
 
+/// Clip a line segment `(p0, p1)` against optional X `[x0, x1)` and Y `[y0, y1)` intervals.
+/// Returns `None` when any active clip interval is empty or the segment has zero visible length.
+priv fn clip_segment_axes(
+    p0: base.Point, p1: base.Point,
+    x_clip: Option<(f32, f32)>, y_clip: Option<(f32, f32)>
+) -> Option<(base.Point, base.Point)> {
+    let t0: f32 = 0.0
+    let t1: f32 = 1.0
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    if x_clip is .Some(xr) {
+        if xr.1 <= xr.0 { return .None }
+        if dx == 0.0 {
+            if p0.x < xr.0 || p0.x >= xr.1 { return .None }
+        } else {
+            let u0 = (xr.0 - p0.x) / dx
+            let u1 = (xr.1 - p0.x) / dx
+            t0 = std.f32.max(t0, std.f32.min(u0, u1))
+            t1 = std.f32.min(t1, std.f32.max(u0, u1))
+        }
+    }
+    if y_clip is .Some(yr) {
+        if yr.1 <= yr.0 { return .None }
+        if dy == 0.0 {
+            if p0.y < yr.0 || p0.y >= yr.1 { return .None }
+        } else {
+            let u0 = (yr.0 - p0.y) / dy
+            let u1 = (yr.1 - p0.y) / dy
+            t0 = std.f32.max(t0, std.f32.min(u0, u1))
+            t1 = std.f32.min(t1, std.f32.max(u0, u1))
+        }
+    }
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 { return .None }
+    .Some((
+        base.Point { x: p0.x + t0 * dx, y: p0.y + t0 * dy },
+        base.Point { x: p0.x + t1 * dx, y: p0.y + t1 * dy }
+    ))
+}
+
+priv fn caret_overflow_clips(h: Host, b: u32) -> bool {
+    if b == 0 || b >= h.view.tree.boxes.len() { return false }
+    let box: view layout.LBox = h.view.tree.boxes[b]
+    if box.style >= h.view.styles.pool.len() { return false }
+    if box.node.is_none() && box.pseudo is .None { return false }
+    if box.kind is .Inline | .Text | .Table | .TableRow | .TableGroup | .TableColumn { return false }
+    if box.node.is_some() && viewport_takes(h, box.node) { return false }
+    let s: view css.ComputedStyle = h.view.styles.pool[box.style]
+    !(s.overflow_x is .Visible) || !(s.overflow_y is .Visible) || s.contain & 4 != 0
+}
+
+priv fn clip_caret_at_box(h: Host, b: u32, start0: base.Point, start1: base.Point, check_overflow: bool) -> Option<(base.Point, base.Point)> {
+    let box: view layout.LBox = h.view.tree.boxes[b]
+    if box.style >= h.view.styles.pool.len() { return .Some((start0, start1)) }
+    let p0 = start0
+    let p1 = start1
+    if check_overflow && caret_overflow_clips(h, b) {
+        let s: view css.ComputedStyle = h.view.styles.pool[box.style]
+        let paint_contain = s.contain & 4 != 0
+        let cx: Option<(f32, f32)> = if paint_contain || !(s.overflow_x is .Visible) {
+            .Some((box.border.l + box.gutter_l, box.w - box.border.r - box.gutter_r))
+        } else { .None }
+        let cy: Option<(f32, f32)> = if paint_contain || !(s.overflow_y is .Visible) {
+            .Some((box.border.t, box.h - box.border.b))
+        } else { .None }
+        let clipped = clip_segment_axes(p0, p1, cx, cy)?
+        p0 = clipped.0
+        p1 = clipped.1
+    }
+    if h.view.styles.position_clip(box.style, box.w, box.h) is .Some(crop) {
+        let clipped = clip_segment_axes(p0, p1, .Some((crop.x, crop.right())), .Some((crop.y, crop.bottom())))?
+        p0 = clipped.0
+        p1 = clipped.1
+    }
+    let path: view str = h.view.styles.pool[box.style].clip_path
+    if path.starts_with("inset(") && path.ends_with(")") {
+        let inset = base.own(path[6..path.len() - 1])
+        let parts = inset.split(" round ")
+        if margins(parts[0]) is .Some(m) {
+            let edges = m
+            for i in 0..4 { edges[i].v = 0.0 - edges[i].v }
+            let r = widened(base.Rect { x: 0.0, y: 0.0, w: box.w, h: box.h }, edges)
+            let clipped = clip_segment_axes(p0, p1, .Some((r.x, r.right())), .Some((r.y, r.bottom())))?
+            p0 = clipped.0
+            p1 = clipped.1
+        }
+    }
+    .Some((p0, p1))
+}
+
+/// Transform and clip a caret segment in box `b`'s local coordinates through all
+/// containing-block clips, transforms, scrolling, and the document viewport.
+priv fn project_caret_segment(h: Host, b: u32, start0: base.Point, start1: base.Point) -> Option<(base.Point, base.Point)> {
+    let anc = b
+    let asteps: u32 = 0
+    while anc != layout.NONE && anc < h.view.tree.boxes.len() && asteps < layout.MAX_DEPTH {
+        let st = h.view.tree.boxes[anc].style
+        if st < h.view.styles.pool.len() && h.view.styles.pool[st].opacity <= 0.0 { return .None }
+        anc = h.view.tree.boxes[anc].parent
+        asteps += 1
+    }
+    let p0 = start0
+    let p1 = start1
+    let at = b
+    let steps: u32 = 0
+    while at != layout.NONE && at < h.view.tree.boxes.len() && steps < layout.MAX_DEPTH {
+        if at != 0 {
+            let clipped = clip_caret_at_box(h, at, p0, p1, at != b)?
+            p0 = clipped.0
+            p1 = clipped.1
+        }
+        let step = box_matrix_step(h, at)
+        let det = step.a * step.d - step.b * step.c
+        if det == 0.0 || !det.is_finite() { return .None }
+        p0 = step.apply(p0.x, p0.y)
+        p1 = step.apply(p1.x, p1.y)
+        let o = h.view.tree.boxes[at].origin
+        if o == layout.NONE { break }
+        if o == 0 {
+            p0 = base.Point { x: p0.x - h.view.scroll.x, y: p0.y - h.view.scroll.y }
+            p1 = base.Point { x: p1.x - h.view.scroll.x, y: p1.y - h.view.scroll.y }
+            break
+        }
+        if o >= h.view.tree.boxes.len() { break }
+        p0 = base.Point { x: p0.x - h.view.tree.boxes[o].scroll_x, y: p0.y - h.view.tree.boxes[o].scroll_y }
+        p1 = base.Point { x: p1.x - h.view.tree.boxes[o].scroll_x, y: p1.y - h.view.tree.boxes[o].scroll_y }
+        at = o
+        steps += 1
+    }
+    clip_segment_axes(p0, p1, .Some((0.0, h.view.size.w)), .Some((0.0, h.view.size.h)))
+}
+
+/// Project a child frame's viewport-relative caret rectangle through `owner` (`<iframe>`),
+/// clipping against the frame's content box, its ancestors, and this document's viewport.
+pub fn project_frame_caret(mut h: Host, owner: base.NodeId, cr: base.Rect) -> Option<base.Rect> {
+    h.ensure_layout()
+    let b = fresh_box(mut h, owner)
+    if b == layout.NONE || b >= h.view.tree.boxes.len() { return .None }
+    let bx: view layout.LBox = h.view.tree.boxes[b]
+    if bx.style >= h.view.styles.pool.len() { return .None }
+    let tx = h.view.styles.pool[bx.style].text
+    if tx < h.view.styles.texts.len() && !(h.view.styles.texts[tx].visibility is .Visible) { return .None }
+    let ox = bx.border.l + bx.padding.l
+    let oy = bx.border.t + bx.padding.t
+    let cw = bx.w - bx.border.l - bx.border.r - bx.padding.l - bx.padding.r
+    let ch = bx.h - bx.border.t - bx.border.b - bx.padding.t - bx.padding.b
+    let p0 = base.Point { x: ox + cr.x, y: oy + cr.y }
+    let p1 = base.Point { x: ox + cr.x, y: oy + cr.y + cr.h }
+    let (c0, c1) = clip_segment_axes(p0, p1, .Some((ox, ox + cw)), .Some((oy, oy + ch)))?
+    let (q0, q1) = project_caret_segment(h, b, c0, c1)?
+    let vx = (q0.x + q1.x) * 0.5
+    let vy = std.f32.min(q0.y, q1.y)
+    let vh = std.f32.max(1.0, std.f32.abs(q1.y - q0.y))
+    .Some(base.Rect { x: vx, y: vy, w: cr.w, h: vh })
+}
+
 /// Viewport-relative caret rectangle `(x, y, w, h)` for a focused text `<input>` or `<textarea>`.
 pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
     let n = input_focused(h)
@@ -138,6 +293,7 @@ pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
     let text_ix = h.view.styles.pool[box.style].text
     if text_ix >= h.view.styles.texts.len() { return .None }
     let ts = h.view.styles.texts[text_ix].clone()
+    if !(ts.visibility is .Visible) { return .None }
     let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
     let dirty = ix < h.html_api.data.len() && h.html_api.data[ix].dirty
     let start_u: u32 = if ix < h.html_api.data.len() { h.html_api.data[ix].start } else { 0 }
@@ -147,6 +303,9 @@ pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
     let ly: f32 = 0.0
     let lh: f32 = 0.0
     if is_ta {
+        let pad_w = box.w - box.border.l - box.border.r
+        let pad_h = box.h - box.border.t - box.border.b
+        if pad_w <= 0.0 || pad_h <= 0.0 { return .None }
         let inner_x = box.border.l + box.padding.l
         let inner_y = box.border.t + box.padding.t
         let inner_w = std.f32.max(1.0, box.client_width() - box.padding.l - box.padding.r)
@@ -160,13 +319,18 @@ pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
         ly = inner_y - box.scroll_y + cy * ts.zoom
         lh = ch * ts.zoom
         if lx < box.border.l - 1.0 || lx > box.w - box.border.r + 1.0 { return .None }
-        if ly + lh < box.border.t || ly > box.h - box.border.b { return .None }
+        let y0 = std.f32.max(ly, box.border.t)
+        let y1 = std.f32.min(ly + lh, box.h - box.border.b)
+        if y1 <= y0 { return .None }
+        ly = y0
+        lh = y1 - y0
     } else {
         let area = paint.text_input_area(h.view.styles, box)
+        if area.w <= 0.0 || area.h <= 0.0 { return .None }
         let inner_x = area.x
         let inner_y = area.y
-        let inner_w = std.f32.max(1.0, area.w)
-        let inner_h = std.f32.max(1.0, area.h)
+        let inner_w = area.w
+        let inner_h = area.h
         let raw_val = if dirty { h.html_api.data[ix].value.clone() } else { base.own(ha(h.doc, n, "value")) }
         let byte_pos = unit_to_byte(raw_val, start_u)
         let is_pw = input_type(h.doc, n) == "password"
@@ -198,9 +362,7 @@ pub fn focused_caret_rect(mut h: Host) -> Option<base.Rect> {
         ly = inner_y + std.f32.max(0.0, (inner_h - lh) * 0.5)
         if lx < inner_x - 1.0 || lx > inner_x + inner_w + 1.0 { return .None }
     }
-    let m = box_matrix(h, b, layout.NONE)
-    let p0 = m.apply(lx, ly)
-    let p1 = m.apply(lx, ly + lh)
+    let (p0, p1) = project_caret_segment(h, b, base.Point { x: lx, y: ly }, base.Point { x: lx, y: ly + lh })?
     let vx = (p0.x + p1.x) * 0.5
     let vy = std.f32.min(p0.y, p1.y)
     let vh = std.f32.max(1.0, std.f32.abs(p1.y - p0.y))

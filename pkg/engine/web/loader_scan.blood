@@ -49,6 +49,9 @@ pub fn Host.inserted(mut h: Host, top: base.NodeId) {
                 if !h.view.csp.is_empty() && h.doc.has_attr(at, base.atom.STYLE) { csp_style_attribute(mut h, at) }
                 image_connected(mut h, at, top)
             } else { discover(mut h, at) }
+            if h.doc.is_element(at, base.atom.DETAILS) && h.view.scripts.template_details.remove(at.ix) {
+                note_unfolded(mut h, at)
+            }
             queue_autofocus(mut h, at)
             if is_script(h.doc, at) { queue_script(mut h, at, false) }
         }
@@ -98,6 +101,7 @@ pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
     pop_attribute(mut h, n, name)
     if name == base.atom.STYLE && !h.view.csp.is_empty() { csp_style_attribute(mut h, n) }
     selection_attribute(mut h.doc, n, name)
+    if name == base.atom.TYPE { number_type_changed(mut h, n) }
     if name == base.atom.WIDTH || name == base.atom.HEIGHT { canvas_resized(mut h, n) }
     let attached = connected(h.doc,n)
     let tag = h.doc.nodes[n.ix].name
@@ -148,7 +152,7 @@ pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
         for i in 0..h.view.sheets.len() {
             if h.view.sheets[i].owner != n || h.view.sheets[i].dead || h.view.sheets[i].depth != 0 { continue }
             h.view.sheets[i].media = base.own(media)
-            if h.cssom.by_slot.lookup((h.at,i.to_u32())) is .Some(id) { h.cssom.sheets[id].media = css.media_list(media) }
+            if h.cssom.by_slot.lookup((h.at.to_u64() << 32) | i.to_u32().to_u64()) is .Some(id) { h.cssom.sheets[id].media = css.media_list(media) }
             h.view.sheets_dirty = true
         }
         return
@@ -237,9 +241,9 @@ priv fn discover(mut h: Host, n: base.NodeId) {
     } else if tag == base.atom.META && h.doc.root_of(n) == h.doc.root {
         h.view.phone_dirty = true
         if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "content-security-policy") { csp_meta(mut h, n) }
-        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "refresh") && h.view.refresh is .None {
+        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "refresh") && h.view.declared is .None && h.view.refresh is .None {
             if parse_refresh(attr_or_empty(h.doc, n, base.atom.CONTENT)) is .Some(r) {
-                if h.resolve(r.url) is .Some(u) { h.view.refresh = .Some((r.seconds, u.clone())); h.view.arrival = .Replace }
+                declare_refresh(mut h, r)
             }
         }
     }
@@ -587,6 +591,10 @@ priv fn add_frame(mut h: Host, n: base.NodeId) {
     }
     let refused = ""
     if text is .None && !object && !csp_url(mut h, "frame-src", url, n, true, false) { refused = url; text = .Some(""); url = "about:blank" }
+    // Explicit about:blank is an inline document too. Filter its own
+    // referrer with the element policy, but inherit the creator's policy
+    // for later requests just like a frame without a src attribute.
+    if url == "about:blank" && text.is_none() { text = .Some("") }
     let size = base.Size { w: number_attr(h.doc, n, base.atom.WIDTH, 300.0), h: number_attr(h.doc, n, base.atom.HEIGHT, 150.0) }
     let v = View.new(h.o, size)
     frame_sandbox(mut v, h.view, h.doc, n)
@@ -597,8 +605,12 @@ priv fn add_frame(mut h: Host, n: base.NodeId) {
     v.asleep = asleep
     v.refused = refused
     // What has no address of its own keeps to the rules of the page that made it.
-    if text is .Some(_) || url.starts_with("data:") || url.starts_with("blob:") { v.csp = h.view.csp.clone() }
+    if text is .Some(_) || url.starts_with("data:") || url.starts_with("blob:") {
+        v.csp = h.view.csp.clone()
+        v.referer_policy = h.view.referer_policy.clone()
+    }
     let referrer = h.doc.url.clone()
+    let nav_policy = navigation_referrer_policy(h.doc, n, h.view.referer_policy.clone())
     let fallback = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
     let ix = h.add_document(move v)
     h.parked[ix].view.context = ix
@@ -612,15 +624,15 @@ priv fn add_frame(mut h: Host, n: base.NodeId) {
     if url == "about:blank" { h.parked[ix].view.blank = true }
     h.enter(ix)
     if text is .Some(t) {
-        h.view.referrer = referrer.clone()
+        h.view.referrer = document_referrer_policy(referrer, url, nav_policy)
         h.doc.base_url = move fallback
         h.set_content(t, url)
         if code is .Some(c) {
             h.view.initial_script_url = true
-            h.view.script_urls.push(c.clone())
+            h.view.script_urls.push((c.clone(), NavigationSource {}))
         }
     } else {
-        h.navigate(url, referrer, frame_blob)
+        h.navigate(url, referrer, frame_blob, nav_policy)
     }
     h.enter(parent)
 }

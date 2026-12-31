@@ -47,7 +47,10 @@ priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
         let text = trusted(mut rt, f, .Script, "${if rt.host.platform.realm.worker_cls == 0 { "Window" } else { "WorkerGlobalScope" }} ${if id == 2 { "setInterval" } else { "setTimeout" }}")?
         f = rt.str(text)
     }
-    let delay = if kind is .Timer && a.argc > 1 { rt.to_number(rt.arg(a, 1))?.to_u32() } else { 0 }
+    let delay: u32 = if kind is .Timer && a.argc > 1 {
+        let ms = rt.to_int32(rt.arg(a, 1))?
+        if ms > 0 { ms.to_u32() } else { 0 }
+    } else { 0 }
     let args: Vec<js.Root> = []
     if kind is .Timer && a.argc > 2 {
         for i in 2..a.argc { args.push(rt.root(rt.arg(a, i))) }
@@ -106,7 +109,7 @@ priv fn timer_call(mut rt: js.Runtime, kind: Callback, handle: u32, stamp: f64) 
 /// string run before write returns; an external one suspends the parser.
 pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
     if rt.host.view.parser.is_empty() {
-        if rt.host.view.scripts.ignore_destructive_writes { return }
+        if rt.host.view.scripts.ignore_destructive_writes || rt.host.view.scripts.aborted { return }
         document_open(mut rt)
     }
     if rt.host.view.parser.is_empty() || !(rt.host.view.scripts.opened || rt.host.view.parser[0].has_insertion_point()) { return }
@@ -115,9 +118,11 @@ pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
     rt.host.view.scripts.write_depth += 1
     defer { rt.host.view.scripts.write_depth -= 1 }
     let first = rt.host.doc.changes.len()
+    let made = rt.host.doc.nodes.len()
     let step = rt.host.view.parser[0].write(mut rt.host.doc, text)
     loop {
         parser_edits(mut rt.host, first)
+        parser_made(mut rt.host, made)
         publish_parser_edits(mut rt)
         scan(mut rt.host, false)
         let .Script(n) = step else { return }
@@ -150,6 +155,7 @@ pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
         }
         if rt.host.view.parser.is_empty() { return }
         first = rt.host.doc.changes.len()
+        made = rt.host.doc.nodes.len()
         step = rt.host.view.parser[0].run(mut rt.host.doc)
     }
 }

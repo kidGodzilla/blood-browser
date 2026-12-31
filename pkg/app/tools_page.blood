@@ -10,6 +10,7 @@ priv struct ToolPage {
     name: str = ""
     message: std.json.Value = .Null
     acted: bool = false
+    selection: Option<(NodeAt,str)> = .None
     refs: Vec<(u32,str)> = []
     numbers: Map<str,u64> = Map.new()
     before: u64 = 0
@@ -42,12 +43,13 @@ priv fn tool_enter(mut c:Cdp,mut p:web.Page,v:std.json.Value) {
     c.tools.url = c.frames[0].url.clone()
     c.tools.before = p.host.doc.version
     c.tools.acted = false
+    c.tools.selection = .None
     c.tools.ready = 0
     c.tools.replay = ""
 }
 
 priv fn tool_send(mut c:Cdp,result:ToolResult) {
-    c.tell_front("{\"op\":\"tool\",\"replay\":${q(c.tools.replay)},\"seq\":${c.tools.seq},\"failed\":${result.failed},\"text\":${q(result.text)},\"png\":${q(result.png)}}")
+    c.tell_front("{\"op\":\"tool\",\"replay\":${q(c.tools.replay)},\"seq\":${c.tools.seq},\"failed\":${result.failed},\"text\":${q(result.text)},\"png\":${q(result.png)},\"nextOffset\":${result.next_offset}}")
     c.tools.seq = 0
     c.tools.message = .Null
 }
@@ -68,6 +70,9 @@ priv fn tool_turn(mut c:Cdp,mut p:web.Page) needs { std.tasks.Tasks } {
         settle(mut c,mut p)
         result = try tool_step(mut c,mut p)
     }
+    // A caller can close this tab as soon as its result arrives. Publish
+    // completed effects first, while deferring navigation and close wishes.
+    if c.tools.name == "evaluate" && !(result is .Ok(.None)) { settle_until(mut c,mut p,false) }
     p.host.deadline = old
     p.host.enter(p.top)
     match result {
@@ -108,6 +113,17 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
     if c.tools.acted {
         if c.nav.is_some() || c.frames[0].loading || !c.downloads.is_empty() { return .None }
         if c.tools.file { return .Some(ToolResult { text:"Download requested. Check the configured download folder." }) }
+        // A change handler can undo the selection or navigate away. Only
+        // check the original control after the page has settled.
+        if c.tools.selection is .Some((a,loader)) && a.doc < p.host.documents() &&
+            c.frames.any({ f => f.live && f.doc == a.doc && f.loader == loader }) {
+            p.host.enter(a.doc)
+            let d: view dom.Document = p.host.doc
+            let there = !p.host.view.gone && !p.host.view.retired && in_document(d,a.node) && d.is_element(a.node,base.atom.SELECT)
+            let refused = there && !web.select_has_value(d,a.node,j_str(j_at(c.tools.message,"args"),"value"))
+            p.host.enter(p.top)
+            if refused { return .Some(tool_bad("The requested option is not selected. The page may have changed the selection.")) }
+        }
         return .Some(ToolResult { text:tool_summary(c,p) })
     }
     let args = j_at(c.tools.message,"args")
@@ -115,7 +131,11 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
         let url = j_str(c.tools.message,"url")
         let .Ok(u) = try std.url.parse(url) else { fail invalid_arg("Use an absolute http:// or https:// URL.") }
         if !(u.scheme is "http" | "https") || !u.userinfo.is_empty() { fail invalid_arg("Only HTTP and HTTPS without embedded credentials are allowed.") }
-        let _ = navigate(mut c,mut p,0,url,"",0,0) ?? fail invalid_arg("Navigation failed. Check URL and network policy.")
+        let reply = navigate(mut c,mut p,0,url,"",0,0) catch { _ => fail invalid_arg("Navigation failed. Check URL and network policy.") }
+        if reply is .Some(body) {
+            let err = j_str(std.json.Value.parse(body) ?? .Null,"errorText")
+            if err != "" { return .Some(tool_bad("Navigation failed: $err.")) }
+        }
         c.tools.acted = true
         return .None
     }
@@ -125,7 +145,7 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
         p.host.enter(p.top)
     }
     if name == "screenshot" {
-        let s = capture(mut c,mut p,.Null) ?? fail invalid_arg("Viewport capture failed. Try a smaller window.")
+        let s = capture_background(mut p,.Null,j_bool(args,"transparent",false)) ?? fail invalid_arg("Viewport capture failed. Try a smaller window.")
         if s.len() > 8388608 { fail invalid_arg("Screenshot exceeds 8 MiB. Reduce --window-size.") }
         let obj = std.json.Value.parse(s) ?? fail invalid_arg("Screenshot encoding failed.")
         return .Some(ToolResult { text:"Current viewport (PNG)",png:j_str(obj,"data") })
@@ -136,11 +156,11 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
     if name is "markdown" | "links" | "html" | "structured_data" | "extract" {
         p.host.enter(c.frames[f].doc)
         let text = tool_read(mut p,name,args)?
-        return .Some(ToolResult { text:tool_slice(tool_mask(text,c.tools.masks),args) })
+        return .Some(tool_sliced(tool_mask(text,c.tools.masks),args))
     }
     if name is "tree" | "find" | "elements" | "forms" {
         let text = tool_tree(mut c,mut p,name,args)?
-        return .Some(ToolResult { text:tool_slice(tool_mask(text,c.tools.masks),args) })
+        return .Some(tool_sliced(tool_mask(text,c.tools.masks),args))
     }
     let target = tool_has_locator(args)
     if name == "wait" {
@@ -162,6 +182,10 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
         let nodes = tool_nodes(c,mut p,args,true)?
         if nodes.len() == 0 { fail invalid_arg("No match. Request tree again, check the frame, or use wait.") }
         if nodes.len() > 1 { fail invalid_arg("More than one match. Use a unique ref from find.") }
+        if name == "select" {
+            let frame = c.frame_of_doc(nodes[0].doc)
+            c.tools.selection = .Some((nodes[0],c.frames[frame].loader.clone()))
+        }
         tool_action(mut c,mut p,name,args,nodes[0])?
     }
     c.tools.acted = true
@@ -206,7 +230,7 @@ priv fn tool_eval(mut c:Cdp,mut p:web.Page,f:u32,args:std.json.Value) -> Option<
     let r = try tool_js(mut p.runtimes[h.ix],mut c.tools.waiting,ctx,args)
     p.close_heap(h)
     match r {
-        .Ok(.Some(text)) => .Some(ToolResult { text:tool_slice(text,args) })
+        .Ok(.Some(text)) => .Some(tool_sliced(text,args))
         .Ok(.None) => .None
         .Err(e) => fail script_error(e.message)
     }

@@ -76,7 +76,8 @@ pub fn Page.release_io(move p: Page) -> net.Handle {
     runtimes.drain_with { move rt => rt.close() }
     active.drain_with { move rt => rt.close() }
     storage_flush(host)
-    let Host { io, tools, gl_pool, .. } = move host
+    let Host { io, tools, gl_pool, jit, .. } = move host
+    if move jit is .Some(port) { port.close() }
     if move gl_pool is .Some(pool) { pool.close() }
     tools.close()
     move io
@@ -253,7 +254,8 @@ pub fn Page.wait(mut p: Page, w: Wait, timeout_ms: u64) fails { LoadError } {
             let list = css.parse_selector(s) catch { css.BadSelector { .. } => fail LoadError { kind: .BadSelector, message: "not a selector: $s" } }
             loop {
                 if !css.query(p.host.doc, p.host.doc.root, list, true).is_empty() { return }
-                if settle_limit(mut p.host, false) { return }
+                // A partial snapshot is useful, but cannot satisfy a missing selector.
+                if settle_limit(mut p.host, false) { fail LoadError { kind: .NoSuchElement, message: "nothing matched $s in time" } }
                 if p.host.active == 0 && !p.host.o.scripts { fail LoadError { kind: .NoSuchElement, message: "nothing matches $s" } }
                 if !p.pump(settle_wake(p.host, until)) && !settle_limit(mut p.host, false) { fail LoadError { kind: .NoSuchElement, message: "nothing matched $s in time" } }
             }
@@ -378,7 +380,11 @@ priv fn loaded_by(mut p: Page, until: u64) fails { LoadError } { p.wait_load(unt
 
 /// Go where a script or a refresh sends the page, and wait for that to load. True when it did: waiting starts anew.
 priv fn moved_on(mut p: Page, end: u64, limit: u64, sprint: bool) -> bool fails { LoadError } {
-    if !pending_navigation(mut p) && p.host.view.phase is .Complete { return false }
+    if !pending_navigation(mut p) {
+        if p.host.view.phase is .Complete { return false }
+        // `window.stop()` ends a load for good. There is nothing to wait for, and to start anew would never end.
+        if p.host.view.phase is .Failed { p.check()?; return false }
+    }
     p.host.scheduler.sprint = false
     p.wait_load(end)?
     let t = now()

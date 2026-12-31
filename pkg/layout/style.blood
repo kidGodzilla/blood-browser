@@ -53,6 +53,8 @@ pub struct LStyle {
     pub align_self: css.Align = .Auto
     pub justify_items: css.Align = .Normal
     pub justify_self: css.Align = .Auto
+    /// `css.ComputedStyle.safe`.
+    pub safe: u8 = 0
     pub row_gap: css.Dim = .Auto
     pub column_gap: css.Dim = .Auto
     pub column: (css.GridLine, css.GridLine) = auto_lines()
@@ -293,6 +295,8 @@ pub struct Ctx {
     pub history:Vec<Remembered> = []
     /// Boxes laid out so far, again counted again. See `Ctx.spent`.
     pub work:u64 = 0
+    /// Grid tracks beyond the first 1,024 of an axis or an item. See `TRACK_EXTRA`.
+    pub long_tracks:u64 = 0
     /// The place of each box in `t.grids`.
     pub tracked:Map<u32,u32> = Map.new()
     pub ls: Vec<LStyle>
@@ -319,6 +323,9 @@ pub struct Ctx {
     priv line_styles: Map<(u32,u32,u32),u32> = Map.new()
     /// The first-line style and its block's text style while such a line is prepared or placed.
     priv leading: Leading = Leading {}
+    /// Requested (rows, columns) only for cells whose published spans were
+    /// clipped to their row group or the track limit in an earlier solve.
+    priv clipped_spans: Map<u32,(u32,u32)> = Map.new()
     priv measured_tables: Map<u32,Table> = Map.new()
     /// The widest content of tables that ask less of their container: see `table_widest`.
     priv wide_tables: Map<u32,f32> = Map.new()
@@ -436,12 +443,12 @@ pub fn Ctx.style_of(mut c: Ctx, s: css.Styles, i: u32) -> u32 {
         flex_direction: p.flex_direction, flex_wrap: p.flex_wrap, grow: fmax(sane(p.flex_grow), 0.0), shrink: fmax(sane(p.flex_shrink), 0.0)
         basis: p.flex_basis, order: p.order
         justify_content: p.justify_content, align_content: p.align_content, align_items: p.align_items
-        align_self: p.align_self, justify_items: p.justify_items, justify_self: p.justify_self
+        align_self: p.align_self, justify_items: p.justify_items, justify_self: p.justify_self, safe: p.safe
         row_gap: p.row_gap, column_gap: p.column_gap, column: p.grid_column, row: p.grid_row
         column_count: p.column_count, column_width: p.column_width, column_rule: side_width(p.column_rule,c.scale), span_all: p.column_span_all
         // A size container is measured without its contents, or queries about its size would chase each other.
         contain: p.contain | (if p.container_type == 2 { 17 } else if p.container_type == 1 { 16 } else { 0 }), clone: p.decoration_clone
-        sleeps: p.content_visibility_auto, room: if p.contain & 1 != 0 || p.container_type == 2 || p.content_visibility_auto { css.contained_size(s,i) } else { base.Size { w: 0.0, h: 0.0 } }
+        sleeps: p.content_visibility_auto, room: if p.contain & 17 != 0 || p.container_type != 0 || p.content_visibility_auto { css.contained_size(s,i) } else { base.Size { w: 0.0, h: 0.0 } }
     }
     // A box floats or is positioned, not both.
     if l.position is .Absolute | .Fixed { l.float = .None }

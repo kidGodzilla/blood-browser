@@ -38,7 +38,11 @@ priv fn disposition_name(d: str) -> str {
             if !std.text.eq_ignore_ascii_case(v[..first], "utf-8") { continue }
             let decoded = ""
             if (try std.url.decode_segment(v[last + 1..], mut decoded)).is_ok() && !decoded.is_empty() { return decoded }
-        } else if key == "filename" { name = v }
+        } else if key == "filename" {
+            // Many servers escape this one too, and Chrome undoes it.
+            let plain = percent_decoded(v)
+            name = if plain == "" { v } else { plain }
+        }
     }
     name
 }
@@ -46,11 +50,38 @@ priv fn disposition_name(d: str) -> str {
 priv fn suggested_name(head: net.Head, url: str, hint: str) -> str {
     let name = disposition_name(web.header(head, "content-disposition"))
     if name != "" { return safe_name(name) }
-    if hint != "" { return safe_name(hint) }
-    if url.starts_with("data:") || url.starts_with("blob:") { return "download" }
+    let kind = web.header(head, "content-type")
+    if hint != "" { return typed_name(safe_name(hint), kind) }
+    if url.starts_with("data:") || url.starts_with("blob:") { return typed_name("download", kind) }
     let path = if (try std.url.parse(url)) is .Ok(u) { u.path.clone() } else { "" }
     let at = if (try path.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
-    safe_name(percent_decoded(path[at..]))
+    typed_name(safe_name(percent_decoded(path[at..])), kind)
+}
+
+/// A name that the server didn't give gets the extension of the type if it has none.
+priv fn typed_name(name: str, kind: str) -> str {
+    if name.contains(".") { return base.own(name) }
+    let end = match lower_ascii(kind[..kind.find(";") ?? kind.len()].trim()) {
+        "application/pdf" => ".pdf", "application/zip" => ".zip", "application/json" => ".json"
+        "application/gzip" | "application/x-gzip" => ".gz", "application/x-tar" => ".tar"
+        "application/msword" => ".doc", "application/vnd.ms-excel" => ".xls"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ".docx"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => ".xlsx"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => ".pptx"
+        "text/plain" => ".txt", "text/csv" => ".csv", "text/html" => ".html", "text/xml" => ".xml", "text/calendar" => ".ics"
+        "image/png" => ".png", "image/jpeg" => ".jpeg", "image/gif" => ".gif", "image/webp" => ".webp", "image/svg+xml" => ".svg"
+        "audio/mpeg" => ".mp3", "audio/wav" => ".wav", "video/mp4" => ".mp4", "video/webm" => ".webm"
+        _ => ""
+    }
+    if end == "" { return base.own(name) }
+    // `safe_name` cuts at 220 bytes, also when the file is saved: the end has to fit in.
+    let stem = ""
+    for c in name.chars() {
+        let before = stem.len()
+        stem.push_scalar(c)
+        if stem.len() + end.len() > 220 { return "${stem[..before]}$end" }
+    }
+    "$stem$end"
 }
 
 /// A server must not choose the directory.

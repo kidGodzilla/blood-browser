@@ -59,6 +59,7 @@ try:
         p = d.find_element(By.XPATH, "//p")
         assert d.execute_script("return {p:arguments[0][0]}", [p])["p"] == p
         assert d.execute_async_script("const done=arguments[1]; setTimeout(()=>done(arguments[0]), 10)", p) == p
+        assert d.execute_async_script("return Promise.resolve(arguments[0])", p) == p
         d.add_cookie({"name": "a", "value": "b"})
         assert d.get_cookie("a")["value"] == "b", d.get_cookies()
         assert d.execute_script("return document.cookie") == "a=b"

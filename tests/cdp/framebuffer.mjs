@@ -95,11 +95,15 @@ const site = createServer((req, res) => {
         body { margin: 0; background: #ffffff; font: 16px/24px monospace; }
         #base-link { position: absolute; left: 10px; top: 10px; display: block; width: 120px; height: 24px; }
         #vanish { position: absolute; left: 10px; top: 44px; display: block; width: 120px; height: 24px; }
-        #frame { position: absolute; left: 40px; top: 90px; width: 220px; height: 80px; border: 0; }
+        #frame-wrap { position: absolute; left: 40px; top: 90px; width: 220px; height: 80px; overflow: hidden; }
+        #frame { width: 220px; height: 80px; border: 0; display: block; }
+        #clip-wrap { position: absolute; left: 10px; top: 180px; width: 160px; height: 24px; overflow: hidden; }
+        #clipped-inp { margin-top: 40px; width: 140px; height: 20px; }
       </style>
       <a id="base-link" href="target">Base link</a>
       <a id="vanish" href="gone" onmousemove="this.remove()">Vanish</a>
-      <iframe id="frame" srcdoc="<!doctype html><body style='margin:0'><input id='fi' value='abc' style='margin:0;width:160px;height:24px;font:16px monospace'></body>"></iframe>`);
+      <div id="frame-wrap"><iframe id="frame" srcdoc="<!doctype html><body style='margin:0'><input id='fi' value='abc' style='margin:0;width:160px;height:24px;font:16px monospace'></body>"></iframe></div>
+      <div id="clip-wrap"><input id="clipped-inp" value="hidden"></div>`);
     return;
   }
   res.end(`<!doctype html>
@@ -434,8 +438,39 @@ try {
   );
   assert.ok(iframeCaret.params.caret.h > 0);
 
+  // Clipping the iframe's parent overflow:hidden container clears the reported caret.
+  await cdp.send(
+    'Runtime.evaluate',
+    { expression: "document.getElementById('frame-wrap').style.height = '0px';" },
+    sessionId,
+  );
+  await waitFrame((e) => e.params.caret === null, 'clipped iframe clears caret');
+
+  // Restore iframe caret, then focus an input hidden below an overflow:hidden parent.
+  await cdp.send(
+    'Runtime.evaluate',
+    { expression: "document.getElementById('frame-wrap').style.height = '80px';" },
+    sessionId,
+  );
+  await waitFrame(
+    (e) => e.params.caret !== null && e.params.caret.x >= 40 && e.params.caret.y >= 90,
+    'restored iframe caret',
+  );
+  await cdp.send(
+    'Runtime.evaluate',
+    {
+      expression:
+        "var ci=document.getElementById('clipped-inp'); ci.focus({preventScroll:true}); ci.setSelectionRange(0, 0);",
+    },
+    sessionId,
+  );
+  const clippedCaret = await waitFrame(
+    (e) => e.params.caret === null,
+    'clipped input clears caret',
+  );
+
   // 8. Small maxWidth cap (dpr <= 0.01) honors cap AND monotonic seq prevents stale ack reuse.
-  const prevSeq = iframeCaret.params.seq;
+  const prevSeq = clippedCaret.params.seq;
   closeSync(fd);
   const capped = await cdp.send(
     'Blood.attachFramebuffer',

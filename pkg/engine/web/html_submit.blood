@@ -15,11 +15,12 @@ pub fn HTMLFormElement_reset(mut rt: js.Runtime, this: base.NodeId) {
             clear_files(mut rt, n)
             if html_tag(rt.host.doc, n) == "output" && rt.host.html_api.data[k].dirty {
                 let s = std.mem.take(mut rt.host.html_api.data[k].value)
-                html_text(mut rt.host.doc, n, s)
+                set_output_text(mut rt, n, s)
             }
             rt.host.html_api.data[k].dirty = false
             rt.host.html_api.data[k].user_edited = false
             rt.host.html_api.data[k].bad_input = false
+            rt.host.html_api.data[k].typed = ""
             rt.host.html_api.data[k].value = ""
             rt.host.html_api.data[k].start = 0
             rt.host.html_api.data[k].end = 0
@@ -57,7 +58,7 @@ priv fn check_submitter(mut rt: js.Runtime, form: base.NodeId, submitter: base.N
 /// Successful controls are in tree order, including controls outside the form.
 /// Use current values/checkedness, not the content attributes.
 pub struct HtmlEntry { pub key: str, pub value: str, pub file: base.NodeId = base.NO_NODE, pub custom: js.Value = js.UNDEFINED }
-pub fn html_entries(rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -> Vec<HtmlEntry> {
+pub fn html_entries(rt: js.Runtime, form: base.NodeId, submitter: base.NodeId, charset: str = "UTF-8") -> Vec<HtmlEntry> {
     let out: Vec<HtmlEntry> = []
     let root = html_tree_root(rt.host.doc, form)
     let at = root
@@ -84,8 +85,14 @@ pub fn html_entries(rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -
             if n != submitter { continue }
             if t == "image" {
                 let prefix = if name.is_empty() { "" } else { "$name." }
-                out.push(HtmlEntry { key: "${prefix}x", value: "0" })
-                out.push(HtmlEntry { key: "${prefix}y", value: "0" })
+                let x = 0i32
+                let y = 0i32
+                if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
+                    x = rt.host.html_api.data[i.to_owned()].spot_x
+                    y = rt.host.html_api.data[i.to_owned()].spot_y
+                }
+                out.push(HtmlEntry { key: "${prefix}x", value: "$x" })
+                out.push(HtmlEntry { key: "${prefix}y", value: "$y" })
                 continue
             }
         }
@@ -99,7 +106,7 @@ pub fn html_entries(rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -
         }
         let value = if tag == "textarea" { HTMLTextAreaElement_value(rt, n) }
             else if tag == "button" { base.own(ha(rt.host.doc, n, "value")) }
-            else if t == "hidden" && std.text.eq_ignore_ascii_case(name, "_charset_") { "UTF-8" }
+            else if t == "hidden" && std.text.eq_ignore_ascii_case(name, "_charset_") { base.own(charset) }
             else { HTMLInputElement_value(rt, n) }
         out.push(HtmlEntry { key: base.own(name), value: move value, file: if t == "file" { n } else { base.NO_NODE } })
         let dir: view str = ha(rt.host.doc, n, "dirname")
@@ -118,14 +125,14 @@ priv fn form_event(mut rt: js.Runtime, form: base.NodeId, cls: u16, name: str, k
     dispatch_event(mut rt, target, h, true)
 }
 
-priv fn html_form_data(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -> Handle fails { js.Throw } {
+priv fn html_form_data(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId, charset: str = "UTF-8") -> Handle fails { js.Throw } {
     check_submitter(mut rt, form, submitter)?
     let i = field_ix(mut rt.host, form)
     if rt.host.html_api.data[i].constructing { fail html_error(mut rt, "InvalidStateError") }
     rt.host.html_api.data[i].constructing = true
     defer { rt.host.html_api.data[i].constructing = false }
     let data = FormData {}
-    let entries = html_entries(rt, form, submitter)
+    let entries = html_entries(rt, form, submitter, charset)
     for e in entries {
         if !e.custom.is_undefined() {
             let ref = unwrap(rt, e.custom)
@@ -149,30 +156,31 @@ priv fn html_form_data(mut rt: js.Runtime, form: base.NodeId, submitter: base.No
 }
 
 priv fn submission_body(mut rt: js.Runtime, h: Handle, enc: str, index: u32) -> (Vec<u8>, str) fails { js.Throw } {
-    if enc == "multipart/form-data" { return multipart(mut rt, h)? }
+    if enc == "multipart/form-data" { return multipart(mut rt, h, index)? }
     let out = ""
+    let plain = std.bytes.Bytes.new()
     for e in rt.host.slots.form_data.at[h.ix].fields {
         let v = if e.1.is_string() { rt.to_utf8(e.1) } else { File_name(rt, Handle { ix: unwrap(rt, e.1).ix }) }
         if enc == "text/plain" {
-            out.push(form_lines(e.0))
+            form_text(rt, mut plain, "${form_lines(e.0)}=${form_lines(v)}\r\n", index)
+            // What the encoding lacks takes more bytes than it did, so the encoded text counts.
+            if plain.len() > rt.heap_limit { fail rt.range_error("Form data too large") }
+            continue
+        }
+        if !out.is_empty() { out.push("&") }
+        if index != NO_SLOT {
+            out.push(legacy_encode(rt.host.network.encodings[index],form_lines(e.0),true))
             out.push("=")
-            out.push(form_lines(v))
-            out.push("\r\n")
+            out.push(legacy_encode(rt.host.network.encodings[index],form_lines(v),true))
         } else {
-            if !out.is_empty() { out.push("&") }
-            if index != NO_SLOT {
-                out.push(legacy_encode(rt.host.network.encodings[index],form_lines(e.0),true))
-                out.push("=")
-                out.push(legacy_encode(rt.host.network.encodings[index],form_lines(v),true))
-            } else {
-                std.url.encode_form(mut out,form_lines(e.0))
-                out.push("=")
-                std.url.encode_form(mut out,form_lines(v))
-            }
+            std.url.encode_form(mut out,form_lines(e.0))
+            out.push("=")
+            std.url.encode_form(mut out,form_lines(v))
         }
         if out.len() > rt.heap_limit { fail rt.range_error("Form data too large") }
     }
-    (std.bytes.of_str(out), if enc == "text/plain" { "text/plain" } else { "application/x-www-form-urlencoded" })
+    if enc == "text/plain" { return (plain.into_vec(), "text/plain") }
+    (std.bytes.of_str(out), "application/x-www-form-urlencoded")
 }
 
 priv fn submit_setting(d: dom.Document, form: base.NodeId, button: base.NodeId, key: str) -> str {
@@ -213,11 +221,13 @@ priv fn submit_form(mut rt: js.Runtime, form: base.NodeId, button: base.NodeId, 
         return
     }
     let enc = if method == "post" { submit_setting(rt.host.doc, form, button, "enctype") } else { "" }
-    let .Ok(entries) = try html_form_data(mut rt, form, button) else { return }
-    if !connected(rt.host.doc, form) { return }
     let encoding = form_encoding(mut rt.host,form)
+    let charset = if encoding == NO_SLOT { "UTF-8" } else { rt.host.network.encodings[encoding].name.clone() }
+    let .Ok(entries) = try html_form_data(mut rt, form, button, charset) else { return }
+    if !connected(rt.host.doc, form) { return }
     let .Ok(body) = try submission_body(mut rt, entries, enc, encoding) else { return }
-    let req = net.Request { url: base.own(action), dest: .Document, mode: .Navigate, stream: true, referrer: rt.host.doc.url.clone(),
+    let form_policy = form_navigation_referrer_policy(rt.host.doc, form, button, rt.host.view.referer_policy.clone())
+    let req = net.Request { url: base.own(action), dest: .Document, mode: .Navigate, stream: true, referrer: rt.host.doc.url.clone(), referer_policy: form_policy,
         chain: net.Chain { form_submission: true, secure_context: mixed_client(rt.host).starts_with("https:") } }
     if method == "post" {
         req.method = "POST"
@@ -234,7 +244,6 @@ priv fn submit_form(mut rt: js.Runtime, form: base.NodeId, button: base.NodeId, 
         if rt.host.view.no_popups || !rt.host.o.scripts || rt.host.tops.len() >= MAX_WINDOWS { return }
         let rel = lower(ha(rt.host.doc, form, "rel"))
         let quiet = has_word(rel, "noreferrer")
-        if quiet { req.referer_policy = "no-referrer" }
         let linked = has_word(rel, "opener") && !quiet && !has_word(rel, "noopener")
         let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
         let context = open_top(mut rt.host, linked, "", size)
@@ -243,11 +252,16 @@ priv fn submit_form(mut rt: js.Runtime, form: base.NodeId, button: base.NodeId, 
     }
     let frame = form_frame(rt.host,form,button)
     if frame != NO_SLOT {
-        if req.method != "POST" && decides_itself(rt.host, frame) { let to = req.url.clone(); send_to(mut rt.host, frame, to) } else { form_to_frame(mut rt.host,frame,move req) }
+        if req.method != "POST" && decides_itself(rt.host, frame) { let to = req.url.clone(); let policy = req.referer_policy.clone(); send_to(mut rt.host, frame, to, policy) } else { form_to_frame(mut rt.host,frame,move req) }
         return
     }
     if nav_object(rt).is_some() {
-        let form_data = if method == "post" { let h = FormData_new(mut rt, form, button) catch { js.Throw { .. } => return }; wrap_form_data(mut rt, h) } else { js.NULL }
+        let form_data = if method == "post" {
+            // Snapshot the submitted entries; a second construction would redispatch formdata.
+            let data = rt.host.slots.form_data.at[entries.ix].clone()
+            let h = add_form_data(mut rt, move data)
+            wrap_form_data(mut rt, h)
+        } else { js.NULL }
         let ask = NavAsk { kind: if req.url == rt.host.doc.url || !rt.host.view.load_over { .Replace } else { .Push }, url: req.url.clone(), user: validate, source: if button.is_some() { button } else { form }, form: form_data }
         if !(navigate_turn(mut rt, ask) ?? false) { return }
     }

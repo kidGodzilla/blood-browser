@@ -1,12 +1,38 @@
 namespace web
 
 test "input: autofocus prefers insertion order and waits for the frame" {
-    let p = input_page("<input id=a autofocus><input id=b autofocus>")?
+    let p = input_page("<main></main>")?
     defer p.close()
+    let _ = p.evaluate("document.querySelector('main').innerHTML='<input id=a autofocus><input id=b autofocus>'")?
     assert p.evaluate("document.activeElement===document.body")? == "true"
     let _ = p.evaluate("var a=document.querySelector('#a');a.remove();document.body.prepend(a)")?
     p.wait_for_function("document.activeElement.id==='b'", 500)?
     assert p.evaluate("document.hasFocus() && document.activeElement!==a")? == "true"
+}
+
+test "input: an autofocus field takes text typed right after the load" {
+    // Without a script on the page too.
+    for script in ["", "<script>var log='';for(const t of ['load','pageshow'])addEventListener(t,()=>log+=t+' ');document.addEventListener('focusin',()=>log+='focus ')</script>"] {
+        let p = input_page("$script<input id=f autofocus><input id=other autofocus>")?
+        defer p.close()
+        p.press("a")?
+        p.press("b")?
+        assert p.evaluate("document.activeElement.id+' '+f.value")? == "\"f ab\""
+        if script != "" { assert p.evaluate("log")? == "\"load pageshow focus \"" }
+    }
+}
+
+test "input: autofocus at the load leaves other focus, fragments and dialogs alone" {
+    let p = input_page("<input id=f autofocus><input id=other><script>addEventListener('load',()=>other.focus())</script>")?
+    defer p.close()
+    p.press("a")?
+    assert p.evaluate("f.value+' '+other.value")? == "\" a\""
+    let _ = p.set_content("<p id=here>text</p><input id=f autofocus>", "https://events.test/#here")
+    p.press("a")?
+    assert p.evaluate("(document.activeElement===document.body)+f.value")? == "\"true\""
+    let _ = p.set_content("<dialog open><input id=inside autofocus></dialog><input id=f autofocus>", "https://events.test/")
+    p.press("a")?
+    assert p.evaluate("inside.value+' '+f.value")? == "\" a\""
 }
 
 test "input: focus rejects hidden and inert descendants; delegates through a closed root" {
@@ -19,6 +45,20 @@ test "input: focus rejects hidden and inert descendants; delegates through a clo
     document.activeElement===host&&root.activeElement===el
     """)?
     assert actual == "true"
+}
+
+test "input: the default focus ring follows Tab, not a click, and yields to the page" {
+    let p = input_page("<button id=x>one</button><a id=y href='#'>two</a><select id=z><option>three</select>")?
+    defer p.close()
+    let _ = p.evaluate("var ring=q=>{let s=getComputedStyle(document.querySelector(q));return [s.outlineStyle,s.outlineWidth,s.outlineColor,s.outlineOffset].join(' ')}")?
+    p.click("#x")?
+    assert p.evaluate("document.activeElement.id+' '+getComputedStyle(document.activeElement).outlineStyle")? == "\"x none\""
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id+' '+ring('#y')")? == "\"y auto 1px rgb(16, 16, 16) 1px\""
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id+' '+ring('#z')")? == "\"z auto 1px rgb(16, 16, 16) 0px\""
+    assert p.evaluate("getComputedStyle(document.querySelector('#y')).outlineStyle")? == "\"none\""
+    assert p.evaluate("document.querySelector('#z').style.outline='none';getComputedStyle(document.querySelector('#z')).outlineStyle")? == "\"none\""
 }
 
 test "input: preventScroll and focusVisible apply only on focus changes" {
@@ -72,6 +112,17 @@ test "a link inside an editing host only takes click focus when the link is not 
     let _ = p.evaluate("x.setAttribute('contenteditable','false')")?
     p.click_at(30.0, 20.0)?
     assert p.evaluate("document.activeElement===x")? == "true"
+}
+
+test "the caret starts where text can go in an editor that gets the focus" {
+    let p = input_page("<div contenteditable><p><br></p></div><div contenteditable><p><input>b</p></div><div contenteditable><button>c</button></div><div contenteditable><img>d</div>")?
+    defer p.close()
+    for i in 0..4 {
+        let _ = p.evaluate("document.querySelectorAll('div')[$i].focus()")?
+        p.press("z")?
+    }
+    assert p.evaluate("[...document.querySelectorAll('div')].map(d=>d.innerHTML.trim()).join(' ')")? ==
+        "\"<p>z</p> <p>z<input>b</p> <button>zc</button> z<img>d\""
 }
 
 test "a frame that is blurred takes the focus from what has it inside, which can have it again" {
@@ -213,4 +264,70 @@ test "focused_caret_rect matches native input text area even with CSS padding" {
     // Native input ignores CSS padding (4px inset); author-bordered input uses border + 20px padding (21px).
     assert std.f64.abs((rn.x.to_f64() - nl) - 4.0) < 1.0
     assert std.f64.abs((rs.x.to_f64() - sl) - 21.0) < 1.0
+}
+
+test "focused_caret_rect hides or clamps carets clipped by ancestors and viewport" {
+    let p = input_page("""
+        <style>
+          body { margin: 0; }
+          input { font: 16px monospace; width: 140px; height: 24px; border: 0; padding: 0; background: #fff; }
+        </style>
+        <div id=clip style="width:160px;height:40px;overflow:hidden">
+          <div style="height:60px"></div>
+          <input id=hidden_y value="abc">
+        </div>
+        <div id=partial style="width:160px;height:40px;overflow:hidden">
+          <div style="height:30px"></div>
+          <input id=part_y value="abc">
+        </div>
+        <div id=scroller style="width:160px;height:40px;overflow:auto">
+          <div style="height:100px"></div>
+          <input id=scrolled value="abc">
+        </div>
+        <div id=xclip style="width:80px;height:30px;overflow-x:clip;overflow-y:visible">
+          <div style="height:50px"></div>
+          <input id=below_xclip value="abc">
+        </div>
+        <div style="width:80px;height:30px;overflow-x:clip;overflow-y:visible;position:relative">
+          <input id=right_xclip value="abc" style="position:absolute;left:100px;top:0">
+        </div>
+        <div style="width:20px;height:20px;overflow:hidden">
+          <input id=escaped value="abc" style="position:absolute;left:220px;top:10px">
+        </div>
+        <div style="width:0;height:0;overflow:hidden"><input id=zero value="abc"></div>
+        <div style="clip-path:inset(50%)"><input id=cpath value="abc"></div>
+        <div style="opacity:0"><input id=opac value="abc"></div>
+        <input id=offscreen value="abc" style="position:absolute;top:2000px;left:10px">
+    """)?
+    defer p.close()
+    // Fully below overflow:hidden parent -> hidden.
+    let _ = p.evaluate("hidden_y.focus({preventScroll:true}); hidden_y.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    // Partially clipped at bottom of overflow:hidden parent -> clamped to parent's bottom edge.
+    let _ = p.evaluate("part_y.focus({preventScroll:true}); part_y.setSelectionRange(0, 0)")?
+    let .Some(rp) = focused_caret_rect(mut p.host) else { assert false; return }
+    let pbot = std.num.parse_f64(p.evaluate("partial.getBoundingClientRect().bottom")?)?
+    assert rp.h > 0.0 && (rp.y + rp.h).to_f64() <= pbot + 0.25
+    // Scroll container: hidden before scroll, visible after scrolling into view.
+    let _ = p.evaluate("scrolled.focus({preventScroll:true}); scrolled.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    let _ = p.evaluate("scroller.scrollTop = 90")?
+    assert focused_caret_rect(mut p.host).is_some()
+    // Single-axis overflow-x:clip; overflow-y:visible allows Y overflow but clips X overflow.
+    let _ = p.evaluate("below_xclip.focus({preventScroll:true}); below_xclip.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_some()
+    let _ = p.evaluate("right_xclip.focus({preventScroll:true}); right_xclip.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    // position:absolute escapes a position:static overflow:hidden ancestor.
+    let _ = p.evaluate("escaped.focus({preventScroll:true}); escaped.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_some()
+    // Zero-sized overflow clip, clip-path:inset(50%), opacity:0, and off-viewport inputs -> hidden.
+    let _ = p.evaluate("zero.focus({preventScroll:true}); zero.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    let _ = p.evaluate("cpath.focus({preventScroll:true}); cpath.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    let _ = p.evaluate("opac.focus({preventScroll:true}); opac.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
+    let _ = p.evaluate("offscreen.focus({preventScroll:true}); offscreen.setSelectionRange(0, 0)")?
+    assert focused_caret_rect(mut p.host).is_none()
 }

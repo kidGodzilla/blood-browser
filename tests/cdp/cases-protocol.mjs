@@ -39,8 +39,43 @@ t('unknown methods get the standard error', async ({ cdp, eq }) => { const p = a
 t('an unknown session gets an error', async ({ cdp, eq }) => { const e = await cdp.send('Page.enable', {}, 'ABCDEF').catch(e => e); eq([e.code, e.message], [-32001, 'Session with given id not found.']); });
 t('text that is not JSON', async ({ cdp, eq }) => { cdp.raw('{oops'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32700); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
 t('a command without an id', async ({ cdp, eq }) => { cdp.raw('{"method":"Browser.getVersion"}'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32600); });
+t('pending evaluations can settle out of order while the page stays responsive', async ({ cdp, eq, ok }) => {
+  const { send } = await cdp.page();
+  const evaluate = expression => send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  const first = evaluate('new Promise(resolve => { window.finishFirst = resolve })');
+  const second = evaluate('new Promise((resolve, reject) => { window.failSecond = reject })');
+  for (let i = 0; i < 12; i++) eq((await evaluate(i + ' + 1')).result.value, i + 1);
+  await evaluate("failSecond(new Error('second'))");
+  ok((await second).exceptionDetails);
+  await evaluate('finishFirst(17)');
+  eq((await first).result.value, 17);
+  eq((await evaluate('Promise.resolve(22)')).result.value, 22);
+  eq((await evaluate('new Promise(resolve => setTimeout(() => resolve(31), 0))')).result.value, 31);
+});
+
 t('missing parameters are errors', async ({ cdp, ok }) => { const p = await cdp.page(); for (const [m, a] of [['Runtime.getProperties', {}], ['DOM.describeNode', {}], ['Fetch.continueRequest', { requestId: 'x' }], ['Runtime.callFunctionOn', { functionDeclaration: '()=>1' }]]) { const e = await p.send(m, a).catch(e => e); ok(e instanceof Error, m); } });
 t('sessions attach and detach', async ({ cdp, eq, ok }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; ok(b !== p.sessionId); eq((await cdp.send('Runtime.evaluate', { expression: '1+1' }, b)).result.value, 2); await cdp.send('Target.detachFromTarget', { sessionId: b }); const e = await cdp.send('Page.enable', {}, b).catch(e => e); eq(e.code, -32001); eq((await p.send('Runtime.evaluate', { expression: '3' })).result.value, 3); });
+t('a screencast shows what is drawn on a canvas', async ({ cdp, ok }) => {
+  const p = await cdp.page(), pictures = [];
+  await p.send('Page.enable');
+  await p.send('Runtime.evaluate', { expression: `document.body.innerHTML = '<canvas id=c width=400 height=300></canvas>'; window.g = c.getContext('2d'); 1` });
+  await p.send('Page.startScreencast', { format: 'png' });
+  // A picture of one color compresses to far less than one of noise.
+  const next = async test => {
+    const end = Date.now() + 5000;
+    while (Date.now() < end) {
+      for (const e of cdp.events.splice(0)) if (e.method === 'Page.screencastFrame') { pictures.push(e.params.data.length); await p.send('Page.screencastFrameAck', { sessionId: e.params.sessionId }); }
+      if (pictures.length && test(pictures.at(-1))) return true;
+      await sleep(50);
+    }
+    return false;
+  };
+  ok(await next(n => n < 20000), 'an empty canvas');
+  await p.send('Runtime.evaluate', { expression: `{ const d = g.createImageData(400, 300); for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256; g.putImageData(d, 0, 0) } 1` });
+  ok(await next(n => n > 200000), 'noise drawn later: ' + pictures);
+  await p.send('Runtime.evaluate', { expression: `g.fillRect(0, 0, 400, 300); 1` });
+  ok(await next(n => n < 20000), 'and painted over: ' + pictures);
+});
 t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const attach = async () => (await cdp.send('Target.attachToTarget',
@@ -384,6 +419,24 @@ t('Enter with a separate char event inserts one newline', async ({ cdp, eq }) =>
   eq(await evaluate('box.value'), '\n\n');
 });
 
+t('Input.dispatchKeyEvent types its text when there is no key', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  for (const html of ['<input>', '<textarea></textarea>', '<div contenteditable></div>']) {
+    await evaluate(`document.body.innerHTML = '${html}'; var box = document.body.firstChild; box.focus();
+      var events = [];
+      for (const name of ['keydown', 'keypress', 'beforeinput', 'input'])
+        box.addEventListener(name, () => events.push(name)); 0`);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: '外' });
+    eq(await evaluate('events.join()'), 'keydown,keypress,beforeinput,input');
+    await send('Input.dispatchKeyEvent', { type: 'char', text: 'a' });
+    eq(await evaluate('box.value ?? box.textContent'), '外a');
+    await send('Input.dispatchKeyEvent', { type: 'char', text: 'Tab' });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: 'End' });
+    eq(await evaluate('box.value ?? box.textContent'), '外aTabEnd');
+  }
+});
+
 t('Security.enable explicitly reports that page security state is unsupported', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const error = await page.send('Security.enable').catch(error => error);
@@ -393,6 +446,21 @@ t('Security.enable explicitly reports that page security state is unsupported', 
 
 
 t('a synchronous request waits out emulated latency without Network.enable', async ({ cdp, base, eq }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); await sleep(300); await p.send('Network.emulateNetworkConditions', { offline: false, latency: 100, downloadThroughput: -1, uploadThroughput: -1 }); const r = await p.send('Runtime.evaluate', { returnByValue: true, expression: `(() => { const x = new XMLHttpRequest(); x.open('GET', '/api/echo', false); try { x.send(); return x.status; } catch (e) { return e.name; } })()` }); eq(r.result.value, 200); });
+t('a preload with nothing to run still makes its named world at once', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  await p.send('Page.enable');
+  await p.send('Runtime.enable');
+  const named = name => cdp.events.filter(e => e.sessionId === p.sessionId && e.method === 'Runtime.executionContextCreated' && e.params.context.name === name).map(e => e.params.context);
+  const add = (worldName, runImmediately) => p.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName, runImmediately });
+  await add('later', false);
+  await add('now', true);
+  await add('now', true);
+  eq([named('later').length, named('now').length], [0, 1]);
+  const { frameTree } = await p.send('Page.getFrameTree');
+  const { executionContextId } = await p.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'now' });
+  eq(executionContextId, named('now')[0].id);
+  eq((await p.send('Runtime.evaluate', { expression: '6*7', contextId: executionContextId })).result.value, 42);
+});
 t('an isolated world can navigate a fragment without a page-world navigation object', async ({ cdp, base, eq, ok }) => {
   const p = await cdp.page();
   await p.send('Page.enable');

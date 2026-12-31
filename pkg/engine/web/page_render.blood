@@ -1,6 +1,9 @@
 /// Styles, layout and paint of the current document, computed when something asks for them.
 namespace web
 
+/// The note of a page with more boxes or text than a layout may have.
+pub const CUT_NOTE: str = "the page is too large to lay out: the end of it was left out"
+
 /// Add a style pass to `--timings`, by what it was about: `why CAUSE #us`, `#n` and how many elements were matched.
 pub fn note_pass(mut h: Host, us: u64) {
     let (cause,tally) = h.view.css.explain(mut h.view.styles)
@@ -61,8 +64,9 @@ pub fn Host.ensure_style(mut h: Host) {
         let at = if h.o.timings { now() } else { 0 }
         h.view.css.explaining = h.o.timings
         let started = at
+        let incremental = false
         if whole {
-            rebuild_sheets(mut h)
+            incremental = rebuild_sheets(mut h)
             if h.o.timings {
                 h.clock.add("sheet index",(now()-at)/1000)
                 at = now()
@@ -102,7 +106,7 @@ pub fn Host.ensure_style(mut h: Host) {
         // Without a script there are no frames to move the clock.
         let alone = h.view.scripts.realm == NO_SLOT
         if alone { tick(mut h, true) }
-        let retained_pool = styles_changed(mut h, before, whole)
+        let retained_pool = styles_changed(mut h, before, whole && !incremental)
         if alone && !h.cssom.anims.is_empty() { begin_pending(mut h) }
         if quiet && h.view.styles.size_parents.is_empty() && h.view.styles.epoch == before.epoch &&
             rebind(mut h, before.of_node, before.pseudos) {
@@ -246,9 +250,11 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
                 let style: view css.ComputedStyle = h.view.styles.pool[id]
                 let vertical = !(h.view.styles.texts[style.text].writing_mode is .HorizontalTb)
                 let both = style.container_type == 2
+                // Shares of a width, such as `fr` columns, add up to a trace less than the
+                // whole: count in 64ths of a px, as scripts see it.
                 measured.insert(node.ix, base.Size {
-                    w: if both || !vertical { std.num.max(w, 0.0) } else { 0.0 }
-                    h: if both || vertical { std.num.max(height, 0.0) } else { 0.0 }
+                    w: if both || !vertical { snapped(std.num.max(w, 0.0)).to_f32() } else { 0.0 }
+                    h: if both || vertical { snapped(std.num.max(height, 0.0)).to_f32() } else { 0.0 }
                 })
             }
             if !h.view.css.feedback(move measured) { break }
@@ -269,7 +275,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
     }
     if h.view.tree.cut && !h.view.cut_noted {
         h.view.cut_noted = true
-        h.note("the page is too large to lay out: the end of it was left out")
+        note_once(mut h, CUT_NOTE)
     }
     h.view.layout_dirty = false
     restore_scroll(mut h)
@@ -368,6 +374,8 @@ priv fn has_face_rules(v: View) -> bool {
     false
 }
 
+/// Load the images that styles name. What has no box, by its own `display: none` or an ancestor's, asks for
+/// none, as in Chrome: the style pass that gives it a box comes back here.
 priv fn style_images(mut h: Host) -> bool {
     h.ensure_style()
     if h.view.style_images_at == h.view.style_pass { return false }
@@ -376,7 +384,7 @@ priv fn style_images(mut h: Host) -> bool {
     let seen: Set<u32> = Set.new()
     for i in 0..h.view.styles.of_node.len() {
         let s = h.view.styles.of_node[i]
-        if s != css.NO_STYLE && seen.insert(s) {
+        if s != css.NO_STYLE && css.rendered_style(h.view.styles, s) && seen.insert(s) {
             let style: view css.ComputedStyle = h.view.styles.pool[s]
             image_urls(style,mut urls)
             if s < h.view.styles.resolved.len() && h.view.styles.resolved[s].props.get_view(css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(url)) {
@@ -387,7 +395,9 @@ priv fn style_images(mut h: Host) -> bool {
             }
         }
     }
-    h.view.styles.pseudos.for_each { _, s => image_urls(h.view.styles.pool[s], mut urls) }
+    h.view.styles.pseudos.for_each { _, s =>
+        if css.rendered_style(h.view.styles, s) { image_urls(h.view.styles.pool[s], mut urls) }
+    }
     let before = h.images.len()
     h.css_pictures = true
     for i in 0..urls.len() { let _ = h.want_image(urls[i]) }
@@ -610,7 +620,8 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
         } else if h.doc.is_element(n,base.atom.INPUT) {
             let kind = input_type(h.doc,n)
             if input_default_mode(kind) || kind == "file" { continue }
-            let value = input_clean(h.doc,n,kind,h.html_api.data[ix].value)
+            let value = if kind == "number" && h.html_api.data[ix].typed != "" { h.html_api.data[ix].typed.clone() }
+                else { input_clean(h.doc,n,kind,h.html_api.data[ix].value) }
             if kind == "password" {
                 let masked = ""
                 for _ in value.chars() { masked.push("•") }

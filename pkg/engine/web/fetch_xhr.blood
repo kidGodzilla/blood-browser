@@ -201,9 +201,19 @@ pub fn XMLHttpRequest_response_xml(mut rt: js.Runtime, this: Handle) -> js.Value
     let cached = rt.host.slots.xml_http_request.at[this.ix].result
     if !cached.is_empty() { return cached }
     let s = xhr_text(rt.host.slots.xml_http_request.at[this.ix])
-    let kind = DOMParserSupportedType.parse(mime) ?? .ApplicationXml
-    let doc = DOMParser_parse_from_string(mut rt,NO_HANDLE,s,kind)
-    let result = wrap_node(mut rt,doc)
+    let result = js.NULL
+    // XML that is not well-formed gives no document, unlike with DOMParser.
+    if mime == "text/html" || (try html.parse_xml_checked(s)).is_ok() {
+        let kind = DOMParserSupportedType.parse(mime) ?? .ApplicationXml
+        let doc = DOMParser_parse_from_string(mut rt,NO_HANDLE,s,kind)
+        // Its links are relative to where it came from.
+        if rt.host.doc.more.get_cloned(doc.ix) is .Some(i) {
+            let info = i.clone()
+            info.url = rt.host.slots.xml_http_request.at[this.ix].response_url.clone()
+            rt.host.doc.more.insert(doc.ix, move info)
+        }
+        result = wrap_node(mut rt,doc)
+    }
     rt.host.slots.xml_http_request.at[this.ix].result = result
     result
 }
@@ -321,6 +331,7 @@ priv fn xhr_next(mut host: Host, id: u64, until: u64) -> Option<net.Event> {
         match move host.io.next_until(until) {
             .None => return .None
             .Some(e) => {
+                if e is .CookieBatch(batch) { host.drain_cookie_batches(); host.publish_cookie_batch(batch); continue }
                 if event_id(e) == id { return .Some(move e) }
                 host.backlog.push(move e)
             }
@@ -354,6 +365,7 @@ priv fn xhr_sync(mut rt: js.Runtime, h: Handle, id: u64, deadline: u64) fails { 
                 if rt.host.observe && rt.host.cause.epoch == rt.host.observation && e is .Head | .Data | .Done {
                     rt.host.cause.response = id
                 }
+                report_blocked_redirect(mut rt.host, API_XHR, e)
                 xhr_event(mut rt,h,move e)
                 rt.host.cause = previous
                 if failed { fail dom_error(mut rt,"NetworkError","Failed to load") }

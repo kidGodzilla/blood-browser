@@ -19,3 +19,37 @@ test "download save never overwrites a file of the same name" {
         assert std.sys.Fs.read_text(second)? == "next"
     }
 }
+
+priv fn named(kind: str, disposition: str, url: str, hint: str) -> str {
+    let headers: Vec<net.Header> = [net.Header { name: "content-type", value: base.own(kind) }, net.Header { name: "content-disposition", value: base.own(disposition) }]
+    suggested_name(net.Head { url: base.own(url), status: 200, status_text: "OK", protocol: "http/1.1", redirected: false, headers: move headers }, url, hint)
+}
+
+test "download names lose their percent escapes and get the extension of the type, as in Chrome" {
+    let at = "https://files.test/get/report"
+    assert named("application/pdf", "attachment; filename=\"a%20b%C3%A9.pdf\"", at, "") == "a bé.pdf"
+    assert named("application/pdf", "attachment; filename=\"50%25.pdf\"", at, "") == "50%.pdf"
+    assert named("application/pdf", "attachment; filename=\"100%.pdf\"", at, "") == "100%.pdf"
+    assert named("application/pdf", "attachment; filename=\"%2e%2e%2Fx\"", at, "") == ".._x"
+    assert named("application/pdf; charset=binary", "attachment", at, "") == "report.pdf"
+    assert named("image/png", "", at, "chart") == "chart.png"
+    assert named("text/csv", "", "data:text/csv,x", "") == "download.csv"
+    let exact = ""
+    for _ in 0..216 { exact.push("a") }
+    assert named("application/pdf", "", at, exact) == "$exact.pdf"
+    let multi = ""
+    for _ in 0..214 { multi.push("a") }
+    assert named("application/pdf", "", at, "${multi}é") == "${multi}é.pdf"
+    assert named("application/pdf", "", at, "${multi}界") == "${multi}.pdf"
+    // A long name still has its extension when it's cut again to save the file.
+    for letter in ["a","é","漢"] {
+        let long = ""
+        for _ in 0..220 { long.push(letter) }
+        let name = named("application/pdf", "", at, long)
+        assert name.len() <= 220 && name.ends_with("$letter.pdf") && safe_name(name) == name
+    }
+    // A server's own name, one with an extension and an unknown type stay as they are.
+    assert named("application/pdf", "attachment; filename=report", at, "") == "report"
+    assert named("application/pdf", "", at, "report.v2") == "report.v2"
+    assert named("application/octet-stream", "", at, "") == "report"
+}

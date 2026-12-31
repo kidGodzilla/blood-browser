@@ -27,9 +27,15 @@ priv fn print_page(mut page: web.Page, job: Job, until: u64, outline: bool = tru
         let _ = page.host.db.metrics(face,10.0)
         let _ = page.host.load_missing_fonts()
     }
+    // Text in inline SVG has no line boxes, so layout didn't ask for its fonts, and a page that a client
+    // drives doesn't look for them after load. Without its font the text prints as blank glyphs.
+    for _round in 0..3 {
+        paint.want_svg_fonts(page.host.doc,page.host.view.styles,mut page.host.db,true)
+        if !page.host.load_missing_fonts() { break }
+    }
     let full = page.host.view.tree.page
     page.host.prepare_pictures(base.Rect { x:0.0,y:0.0,w:full.w,h:full.h })
-    let options = print.Options { paper,outline,boxes:move setup.1,title:move title,ranges:job.page_ranges.clone(),header_footer:job.header_footer,background:job.print_background,until }
+    let options = print.Options { paper,outline,tagged:job.tagged_pdf,boxes:move setup.1,title:move title,ranges:job.page_ranges.clone(),header_footer:job.header_footer,background:job.print_background,until }
     page.host.clock.start()
     let bytes = print.pdf(mut page.host.view.tree,page.host.doc,mut page.host.view.styles,mut page.host.db,page.host.pictures,options) catch {
         print.Error { message } => return Output.failed(.BadJob,message)

@@ -12,6 +12,7 @@ description: Options from the built-in help for each mode.
 | `-o, --output <OUTPUT>` | File, or - for stdout (default) |
 | `--sync` | Flush output files and parent directories for power-loss durability |
 | `-j, --concurrency <CONCURRENCY>` | Parallel pages, 1..64 (default 4) |
+| `--urls-file <URLS-FILE>` | More URLs from a text file, one per line, or - for stdin; lines starting with # are skipped |
 | `--html <HTML>` | Use literal HTML; URL sets the base |
 | `--viewport <VIEWPORT>` | WIDTHxHEIGHT in CSS pixels (1280x720) |
 | `--width <WIDTH>` | Viewport width |
@@ -23,6 +24,7 @@ description: Options from the built-in help for each mode.
 | `--landscape` | PDF: turn paper sideways |
 | `--print-background` | PDF: include backgrounds |
 | `--header-footer` | PDF: document title and page numbers in margins |
+| `--tagged-pdf` | PDF: tag headings, paragraphs and table cells |
 | `--full-page` | Capture the whole page |
 | `--selector <SELECTOR>` | Limit output to a CSS selector |
 | `--format <FORMAT>` | Screenshot: png or jpeg (default png unless .jpg/.jpeg); tables: json or csv |
@@ -42,6 +44,7 @@ description: Options from the built-in help for each mode.
 | `--advance-ms <ADVANCE-MS>` | Let this much page time pass after loading, without waiting for it: timers and script animations run |
 | `--settle-ms <SETTLE-MS>` | Soft limit on script settling, in milliseconds (5000) |
 | `--timeout, --timeout-ms <TIMEOUT>` | Total timeout in milliseconds (30000) |
+| `--fail` | Count a page as failed (exit 4) if the site answers with status 400 or higher |
 | `-H, --header <HEADER>` | Name: value (repeatable) |
 | `-b, --cookie <COOKIE>` | name=value (repeatable) |
 | `--cookie-file <COOKIE-FILE>` | JSON object or array, Netscape file or name=value lines |
@@ -49,13 +52,16 @@ description: Options from the built-in help for each mode.
 | `--language <LANGUAGE>` | Accept-Language header |
 | `--proxy <PROXY>` | HTTP(S) or SOCKS5 proxy URL |
 | `--no-proxy <NO-PROXY>` | Comma-separated hosts to bypass proxy |
+| `--block-private-networks` | Refuse private, loopback and link-local addresses, and local files |
+| `--allow-origin <ALLOW-ORIGIN>` | Contact only this exact origin, and no local files: https://example.org (repeatable) |
 | `--insecure` | Skip TLS certificate verification |
 | `--no-javascript, --no-js` | Disable page scripts |
 | `--dark` | Prefer dark mode |
+| `--block-hosts <BLOCK-HOSTS>` | Hosts not to contact, subdomains included: ads.example,stats.example (repeatable) |
 | `--block <BLOCK>` | image,font,style,script,media (repeatable) |
-| `--script <SCRIPT>` | JavaScript source for eval |
-| `--spec <SPEC>` | Extraction specification as JSON |
-| `--actions <ACTIONS>` | Ordered actions as a JSON array |
+| `--script <SCRIPT>` | JavaScript source for eval, or @FILE (@- for stdin) |
+| `--spec <SPEC>` | Extraction specification as JSON, or @FILE (@- for stdin) |
+| `--actions <ACTIONS>` | Ordered actions as a JSON array, or @FILE (@- for stdin) |
 | `--outputs <OUTPUTS>` | render: comma-separated screenshot,markdown,html,text,data (data is what --script gives) |
 | `--cookie-jar <COOKIE-JAR>` | Read and update a JSON cookie jar (one URL) |
 | `--clock-ms <CLOCK-MS>` | The date pages see, in Unix milliseconds, for repeatable runs |
@@ -87,6 +93,7 @@ description: Options from the built-in help for each mode.
 | `--io-timeout <IO-TIMEOUT>` | Read, keep-alive or write deadline in ms (10000) |
 | `--token <TOKEN>` | Bearer token (prefer BLOOD_BROWSER_TOKEN or --token-file) |
 | `--token-file <TOKEN-FILE>` | Read bearer token from file |
+| `--block-private-networks` | Refuse private destinations and per-job proxies even without authentication |
 | `--allow-private-networks` | Allow private destinations even with authentication |
 | `-h, --help` | Print help |
 
@@ -104,8 +111,9 @@ description: Options from the built-in help for each mode.
 | `--token=TEXT` | Prefer BLOOD_BROWSER_TOKEN. Required off loopback. |
 | `--max-clients=N` | Shared WebSocket limit (256); also caps WebDriver sessions |
 | `--block-request=HOST,METHOD,TYPE` | Block matching requests (* for any field, repeatable) |
-| `--page-memory-mb=N` | CDP page memory budget in MiB (768 to 1536, default 768) |
+| `--page-memory-mb=N` | CDP page memory budget in MiB (256 to 1536, default 768; serve --cdp or CDP launcher) |
 | `--process-per-page` | Start a fresh process for every independent page; disable reuse |
+| `--allow-origin URL` | Limit browser requests to this exact origin (repeatable) |
 | `--allow-private-networks` | Allow private destinations with a token |
 | `--allow-local-files` | Allow file access with a token |
 | `--shared` | Share a browser between clients instead of isolating connections |
@@ -121,6 +129,7 @@ description: Options from the built-in help for each mode.
 | `--enable-automation, --enable-unsafe-extension-debugging` | Local launch only: request extension debugging |
 | `--auto-open-devtools-for-tabs` | Open the built-in inspector for new tabs |
 | `--disable-extensions` | Disable extension debugging |
+| `--disable-frame-rate-limit` | Run page frames up to 1000 times a second instead of 60 |
 | `--window-size=W,H` | Initial viewport width and height |
 | `--user-agent=TEXT` | User-Agent |
 | `--lang=TEXT` | Language |

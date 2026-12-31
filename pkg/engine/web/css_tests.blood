@@ -438,3 +438,41 @@ test "selectorText accepts relative scoped selectors without adding an ampersand
     assert run(mut rt,"getComputedStyle(t).color") == "rgb(0, 128, 0)"
     assert run(mut rt,"r.selectorText='> > .bad';r.selectorText") == "> .item"
 }
+
+test "getComputedStyle says transform without the individual transforms, and in 3D" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<style>div{width:50px;height:20px}</style><div id=a style='scale:1.1;translate:0 -50%'></div><div id=b style='rotate:90deg;transform:translate(50%,10px)'></div><div id=c style='transform:rotateY(180deg)'></div><div id=d style='transform:translate3d(-100%,0,0)'></div><div id=e style='transform:perspective(100px) translate3d(50%,0,20px)'></div>")
+    assert run(mut rt,"getComputedStyle(a).transform") == "none"
+    assert run(mut rt,"a.getBoundingClientRect().width") == "55"
+    assert run(mut rt,"getComputedStyle(b).transform") == "matrix(1, 0, 0, 1, 25, 10)"
+    assert run(mut rt,"getComputedStyle(c).transform") == "matrix3d(-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1)"
+    assert run(mut rt,"getComputedStyle(d).transform") == "matrix(1, 0, 0, 1, -50, 0)"
+    assert run(mut rt,"getComputedStyle(e).transform") == "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.01, 25, 0, 20, 0.8)"
+}
+
+test "thousands of finished animations and adoptedStyleSheets reuse native modules without overflowing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body><p id=p>x</p></body>")
+    let before_mods = rt.mods.len()
+    assert run(mut rt, "let resolved=0, events=0; for(let i=0;i<4500;i++){ const a=p.animate([{opacity:0},{opacity:1}],0); a.finished.then(()=>{ resolved++ }); a.onfinish=()=>{ events++ }; } resolved") == "0"
+    run_frame(mut rt, [], 16.0)
+    run_frame(mut rt, [], 32.0)
+    assert run(mut rt, "resolved + '|' + events") == "4500|4500"
+    assert run(mut rt, "const sh=new CSSStyleSheet(); sh.replaceSync('b{color:rgb(255,0,0)}'); let thrown=0, last=null; for(let i=0;i<4500;i++){ const h=document.createElement('div'); const r=h.attachShadow({mode:'open'}); r.innerHTML='<b>x</b>'; document.body.append(h); try{ r.adoptedStyleSheets=[sh] }catch(e){ thrown++ } last=r } thrown + '|' + getComputedStyle(last.firstChild).color") == "0|rgb(255, 0, 0)"
+    assert rt.mods.len() <= before_mods + 4
+}
+
+test "ten thousand finished animations and adoptedStyleSheets stay within cached native modules" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body><p id=p>x</p></body>")
+    let before_mods = rt.mods.len()
+    assert run(mut rt, "let resolved=0, events=0; for(let i=0;i<10000;i++){ const a=p.animate([{opacity:0},{opacity:1}],0); a.finished.then(()=>{ resolved++ }); a.onfinish=()=>{ events++ }; } resolved") == "0"
+    run_frame(mut rt, [], 16.0)
+    run_frame(mut rt, [], 32.0)
+    assert run(mut rt, "resolved + '|' + events") == "10000|10000"
+    assert run(mut rt, "const sh=new CSSStyleSheet(); sh.replaceSync('b{color:rgb(255,0,0)}'); let thrown=0, lastHost=null, lastRoot=null; for(let i=0;i<10000;i++){ const h=document.createElement('div'); const r=h.attachShadow({mode:'open'}); r.innerHTML='<b>x</b>'; try{ r.adoptedStyleSheets=[sh] }catch(e){ thrown++ } lastHost=h; lastRoot=r } document.body.append(lastHost); thrown + '|' + getComputedStyle(lastRoot.firstChild).color") == "0|rgb(255, 0, 0)"
+    assert rt.mods.len() <= before_mods + 4
+}

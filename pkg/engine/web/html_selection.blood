@@ -105,13 +105,12 @@ pub fn HTMLTextAreaElement_set_selection_direction(mut rt: js.Runtime, this: bas
 pub fn HTMLInputElement_select(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
     // Numbers and addresses can be selected, though scripts can't ask what is.
     if input_type(rt.host.doc, this) is "number" | "email" {
-        let end = html_units(HTMLInputElement_value(rt, this))
+        let end = html_units(edit_value(rt, this))
         edit_set(mut rt.host, this, 0, end)
         let _ = fire_event(mut rt, node_target(rt.host.doc, this), "select", true, false, false)
-        return
-    }
-    if !text_control(rt.host.doc, this) { return }
-    select_range(mut rt, this, 0, 0xffffffff, "none")?
+    } else if text_control(rt.host.doc, this) { select_range(mut rt, this, 0, 0xffffffff, "none")? }
+    // As in Chrome, which does so for every type. "Copy" buttons count on it.
+    HTMLOrSVGOrMathMLElement_focus(mut rt, this, FocusOptions {})
 }
 pub fn HTMLInputElement_set_selection_range(mut rt: js.Runtime, this: base.NodeId, start: u32, end: u32, direction: Option<str>) fails { js.Throw } {
     select_range(mut rt, this, start, end, direction ?? "none")?
@@ -126,6 +125,7 @@ pub fn HTMLInputElement_set_range_text_2(mut rt: js.Runtime, this: base.NodeId, 
 
 pub fn HTMLTextAreaElement_select(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
     if text_control(rt.host.doc, this) { select_range(mut rt, this, 0, 0xffffffff, "none")? }
+    HTMLOrSVGOrMathMLElement_focus(mut rt, this, FocusOptions {})
 }
 pub fn HTMLTextAreaElement_set_selection_range(mut rt: js.Runtime, this: base.NodeId, start: u32, end: u32, direction: Option<str>) fails { js.Throw } {
     select_range(mut rt, this, start, end, direction ?? "none")?

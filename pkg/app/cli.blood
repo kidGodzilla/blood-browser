@@ -2,22 +2,59 @@ namespace app
 
 priv const INTRO: str = """
 blood-browser COMMAND [OPTIONS] URL ...
-  render: multiple outputs as JSON
-  screenshot: PNG or JPEG; markdown: readable Markdown
-  html: page markup; text: plain text
-  links: links as JSON; metadata: document metadata as JSON
-  tables --format json|csv; extract --spec JSON; eval --script JAVASCRIPT
-  pdf: print to PDF; serve: HTTP API (serve --help)
-  doctor: check the host; version: print version
-  serve --webdriver: WebDriver server (serve --webdriver --help)
-  serve --cdp: DevTools server (serve --cdp --help)
-  agent: interactive browser or one-shot tasks (agent --help)
-  run FILE.js: execute a page script without a model (run --help)
-  mcp: MCP over stdio; serve --mcp: Streamable HTTP (mcp --help)
-  reference: environment and job errors as JSON
-  help: show this help
-URLs default to https:// (http:// for localhost). Use --html instead for literal HTML.
+
+START HERE
+  screenshot URL -o page.png        Capture a page you can inspect
+  markdown URL                      Read a page as clean Markdown
+  text URL                          Extract plain text for a quick pass
+  html URL                          Save page markup
+  links URL                         List links as JSON
+  metadata URL                      Read document metadata as JSON
+  tables URL --format csv           Export tables as JSON or CSV
+
+AUTOMATE A WORKFLOW
+  render URL --outputs LIST         Produce JSON output from one visit
+  extract URL --spec JSON           Pull structured data with CSS selectors
+  eval URL --script JS              Run JavaScript in the page
+  pdf URL -o page.pdf               Print a page to PDF
+  run FILE.js                       Execute a page script without a model
+
+CONNECT & OPERATE
+  serve                             Run the HTTP API
+  serve --cdp --port 9222           Drive the browser through DevTools
+  serve --webdriver                 Run a WebDriver-compatible server
+  mcp                               Offer browser tools over stdio
+  serve --mcp                       Offer Streamable HTTP MCP
+  agent                             Browse interactively or run one task
+
+UTILITY
+  doctor                            Check this host
+  version                           Print the version
+  reference                         Print environment and job errors as JSON
+  help                              Show this guide
+
+URLs default to https:// (http:// for localhost). Use --html for literal HTML.
+Next: blood-browser screenshot https://example.com -o page.png
+More: blood-browser COMMAND --help · safe first step: blood-browser doctor
 """
+
+priv const TTY_MARK: str = "\u{1b}[38;5;160m      ▄\n     ▟█▙\n    ▟███▙\u{1b}[0m\n\u{1b}[38;5;196m   ▟█▀████\u{1b}[0m\n\u{1b}[38;5;203m   ██▄████\u{1b}[0m\n\u{1b}[38;5;160m    ▀███▀\u{1b}[0m\n\n\u{1b}[1mBLOOD BROWSER\u{1b}[0m\nCapture, inspect and automate web pages.\n"
+
+
+priv fn root_help(tty: bool, color: bool) -> str {
+    if !tty || !color { return INTRO.clone() }
+    let red = "\u{1b}[1;38;5;160m"
+    let reset = "\u{1b}[0m"
+    let help = INTRO.replace("START HERE", "${red}START HERE$reset")
+        .replace("AUTOMATE A WORKFLOW", "${red}AUTOMATE A WORKFLOW$reset")
+        .replace("CONNECT & OPERATE", "${red}CONNECT & OPERATE$reset")
+        .replace("UTILITY", "${red}UTILITY$reset")
+    "$TTY_MARK\n$help"
+}
+
+priv fn color_help() -> str needs { std.sys.Stdio, std.sys.Env } {
+    root_help(std.sys.Stdio.is_tty(1), !std.sys.Env.var("NO_COLOR").is_some() && std.sys.Env.var("TERM") != .Some("dumb"))
+}
 
 priv const EXIT_HELP: str = """
 Multiple URLs: stdout is ordered JSON Lines, or put {n} in the output path (1-based).
@@ -26,7 +63,7 @@ For several URLs the highest error code wins.
 """
 
 priv fn option(mut s: cli.Spec, name: str, short: str, help: str) {
-    let kind: cli.Kind = if name is "header" | "cookie" | "block" { .Many } else { .Maybe }
+    let kind: cli.Kind = if name is "header" | "cookie" | "block" | "block-hosts" | "allow-origin" { .Many } else { .Maybe }
     let _ = cli.arg(mut s, cli.ROOT_CMD, name.clone(), kind, cli.Attrs {
         role: .Option { long: name.clone(), short: short.clone(), aliases: match name { "timeout" => ["timeout-ms"], "wait-for" => ["wait-selector"], _ => [] } }, help: help.clone()
     })
@@ -38,12 +75,13 @@ priv fn flag(mut s: cli.Spec, name: str, help: str) {
     })
 }
 
-priv fn page_spec() -> cli.Spec {
-    let s = cli.root("blood-browser", INTRO.clone())
+priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
+    let s = cli.root("blood-browser", move intro)
     let _ = cli.arg(mut s, cli.ROOT_CMD, "url", .Many, cli.Attrs { role: .Positional { value_name: "URL" } })
     option(mut s, "output", "o", "File, or - for stdout (default)")
     flag(mut s, "sync", "Flush output files and parent directories for power-loss durability")
     option(mut s, "concurrency", "j", "Parallel pages, 1..64 (default 4)")
+    option(mut s, "urls-file", "", "More URLs from a text file, one per line, or - for stdin; lines starting with # are skipped")
     option(mut s, "html", "", "Use literal HTML; URL sets the base")
     option(mut s, "viewport", "", "WIDTHxHEIGHT in CSS pixels (1280x720)")
     option(mut s, "width", "", "Viewport width")
@@ -55,6 +93,7 @@ priv fn page_spec() -> cli.Spec {
     flag(mut s, "landscape", "PDF: turn paper sideways")
     flag(mut s, "print-background", "PDF: include backgrounds")
     flag(mut s, "header-footer", "PDF: document title and page numbers in margins")
+    flag(mut s, "tagged-pdf", "PDF: tag headings, paragraphs and table cells")
     flag(mut s, "full-page", "Capture the whole page")
     option(mut s, "selector", "", "Limit output to a CSS selector")
     option(mut s, "format", "", "Screenshot: png or jpeg (default png unless .jpg/.jpeg); tables: json or csv")
@@ -74,6 +113,7 @@ priv fn page_spec() -> cli.Spec {
     option(mut s, "advance-ms", "", "Let this much page time pass after loading, without waiting for it: timers and script animations run")
     option(mut s, "settle-ms", "", "Soft limit on script settling, in milliseconds (5000)")
     option(mut s, "timeout", "", "Total timeout in milliseconds (30000)")
+    flag(mut s, "fail", "Count a page as failed (exit 4) if the site answers with status 400 or higher")
     option(mut s, "header", "H", "Name: value (repeatable)")
     option(mut s, "cookie", "b", "name=value (repeatable)")
     option(mut s, "cookie-file", "", "JSON object or array, Netscape file or name=value lines")
@@ -81,13 +121,16 @@ priv fn page_spec() -> cli.Spec {
     option(mut s, "language", "", "Accept-Language header")
     option(mut s, "proxy", "", "HTTP(S) or SOCKS5 proxy URL")
     option(mut s, "no-proxy", "", "Comma-separated hosts to bypass proxy")
+    flag(mut s, "block-private-networks", "Refuse private, loopback and link-local addresses, and local files")
+    option(mut s, "allow-origin", "", "Contact only this exact origin, and no local files: https://example.org (repeatable)")
     flag(mut s, "insecure", "Skip TLS certificate verification")
     flag(mut s, "no-javascript", "Disable page scripts")
     flag(mut s, "dark", "Prefer dark mode")
+    option(mut s, "block-hosts", "", "Hosts not to contact, subdomains included: ads.example,stats.example (repeatable)")
     option(mut s, "block", "", "image,font,style,script,media (repeatable)")
-    option(mut s, "script", "", "JavaScript source for eval")
-    option(mut s, "spec", "", "Extraction specification as JSON")
-    option(mut s, "actions", "", "Ordered actions as a JSON array")
+    option(mut s, "script", "", "JavaScript source for eval, or @FILE (@- for stdin)")
+    option(mut s, "spec", "", "Extraction specification as JSON, or @FILE (@- for stdin)")
+    option(mut s, "actions", "", "Ordered actions as a JSON array, or @FILE (@- for stdin)")
     option(mut s, "outputs", "", "render: comma-separated screenshot,markdown,html,text,data (data is what --script gives)")
     option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (one URL)")
     option(mut s, "clock-ms", "", "The date pages see, in Unix milliseconds, for repeatable runs")
@@ -97,6 +140,8 @@ priv fn page_spec() -> cli.Spec {
     flag(mut s, "timings", "Include stage timings in JSON")
     cli.with_after_help(move s, EXIT_HELP)
 }
+
+priv fn page_spec() -> cli.Spec { page_spec_with_intro(INTRO.clone()) }
 
 priv fn values(m: cli.Matches, key: str) -> Vec<str> { cli.texts(m, cli.ROOT_CMD, key) }
 priv fn has(m: cli.Matches, key: str) -> bool { cli.count_hits(m, cli.ROOT_CMD, key) > 0 }
@@ -109,13 +154,16 @@ priv fn number(m: cli.Matches, key: str, fallback: u64, lo: u64, hi: u64) -> u64
     want_u64(key, .Str(value(m, key, "$fallback")), true, lo, hi)?
 }
 
+/// JSON, Netscape, or name=value cookies. Tolerates what Windows editors and shells add: a byte order mark and CRLF.
 priv fn cookies_from(mut r: ApiRequest, text: str) fails { ApiError } {
-    if text.trim().starts_with("{") || text.trim().starts_with("[") {
-        let v = std.json.decode_value_bytes(text, 16) ?? fail bad("invalid JSON in cookie file")
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let body = text[start..]
+    if body.trim().starts_with("{") || body.trim().starts_with("[") {
+        let v = std.json.decode_value_bytes(body, 16) ?? fail bad("invalid JSON in cookie file")
         set_field(mut r, "cookies", v, false)?
         return
     }
-    for line in text.lines() {
+    for line in body.lines() {
         let http = line.starts_with("#HttpOnly_")
         if line.trim() == "" || (line.starts_with("#") && !http) { continue }
         if !line.contains("\t") { r.job.cookies.push(cookie_text(line)?); continue }
@@ -131,23 +179,52 @@ priv fn cookies_from(mut r: ApiRequest, text: str) fails { ApiError } {
     }
 }
 
+/// One URL per line. Tolerates what Windows editors and shells add: a byte order mark and CRLF.
+priv fn listed_urls(mut urls: Vec<str>, text: str) fails { ApiError } {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let before = urls.len()
+    let n: u64 = 0
+    for line in text[start..].lines() {
+        n += 1
+        let url = line.trim()
+        if url == "" || url.starts_with("#") { continue }
+        let address = tidy_url(url) catch { ApiError { message, .. } => fail bad("--urls-file line $n: $message") }
+        let _ = std.url.parse(address) ?? fail bad("--urls-file line $n: invalid URL")
+        urls.push(move address)
+    }
+    if urls.len() == before { fail bad("no URLs in --urls-file") }
+}
+
+priv fn read_urls_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path != "-" { return std.sys.Fs.read(path)? }
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 priv struct Batch {
     job: Job
     urls: Vec<str>
     output: str
     synced: bool
     jar: str = ""
+    /// `--fail`: an HTTP error page is a failure.
+    fail_http: bool = false
     json: bool
     width: u64
 }
 
-priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs } fails { ApiError, std.sys.IoError } {
+priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, std.sys.IoError } {
     let r = ApiRequest { job: Job { what, native_depth: NATIVE_DEPTH } }
+    let stdin = ""
     for name in ["paper","margin","page-ranges","html","width","height","scale","selector","format","text-aa","fixed-font","quality","animations","wait-until","wait-for","wait-function","delay-ms","advance-ms","settle-ms","timeout","header","cookie","user-agent","language","proxy","no-proxy","script","spec","clock-ms","seed","timezone"] {
         let key = if name == "timeout" { "timeout_ms" } else { name.replace("-", "_") }
-        for v in values(m, name) { set_field(mut r, key, .Str(v.clone()), true)? }
+        for v in values(m, name) {
+            let text = if name is "script" | "spec" { option_text(name, v, mut stdin)? } else { v.clone() }
+            set_field(mut r, key, .Str(text), true)?
+        }
     }
-    for name in ["landscape","print-background","header-footer","dark","full-page","transparent","main-only","prefer-markdown","insecure","json","timings"] {
+    for name in ["landscape","print-background","header-footer","tagged-pdf","dark","full-page","transparent","main-only","prefer-markdown","insecure","json","timings"] {
         if has(m, name) { set_field(mut r, name.replace("-", "_"), .Bool(true), true)? }
     }
     if has(m, "viewport") {
@@ -158,7 +235,7 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs } fails { 
         set_field(mut r, "height", .Str(dims[1].clone()), true)?
     }
     if has(m, "actions") {
-        let v = std.json.decode_value_bytes(value(m, "actions", ""), 16) ?? fail bad("invalid actions JSON")
+        let v = std.json.decode_value_bytes(option_text("actions", value(m, "actions", ""), mut stdin)?, 16) ?? fail bad("invalid actions JSON")
         set_field(mut r, "actions", v, false)?
     }
     if has(m, "outputs") {
@@ -169,16 +246,29 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs } fails { 
         cookies_from(mut r, std.text.from_utf8_slice(bytes) ?? fail bad("cookie file isn't UTF-8"))?
     }
     if has(m, "block") { set_field(mut r, "block", .Str(std.text.join(values(m, "block"), ",")), true)? }
+    if has(m, "block-hosts") { set_field(mut r, "block_hosts", .Str(std.text.join(values(m, "block-hosts"), ",")), true)? }
+    for v in values(m, "allow-origin") {
+        let site = exact_origin(v)?
+        if r.job.allow_origins.len() >= 128 { fail bad("At most 128 allowed origins") }
+        r.job.allow_origins.push(site)
+    }
+    if has(m, "block-private-networks") { r.job.allow_private = false }
+    // A file: URL has neither a network address nor an origin to check, so either limit refuses it.
+    r.job.allow_file = r.job.allow_private && r.job.allow_origins.is_empty()
     r.job.links = !has(m, "no-links")
     r.job.images = !has(m, "no-images")
     r.job.scripts = !has(m, "no-javascript")
     let urls: Vec<str> = []
     let operands = values(m, "url")
     if operands.len() >= 2 {
-        if what is .Evaluate && r.job.source == "" { r.job.source = operands.pop() ?? "" }
-        if what is .Extract && r.job.spec == "" { r.job.spec = operands.pop() ?? "" }
+        if what is .Evaluate && r.job.source == "" { r.job.source = option_text("script", operands.pop() ?? "", mut stdin)? }
+        if what is .Extract && r.job.spec == "" { r.job.spec = option_text("spec", operands.pop() ?? "", mut stdin)? }
     }
     for url in operands { urls.push(tidy_url(url)?) }
+    if has(m, "urls-file") {
+        let bytes = read_urls_file(value(m, "urls-file", ""))?
+        listed_urls(mut urls, std.text.from_utf8_slice(bytes) ?? fail bad("--urls-file isn't UTF-8"))?
+    }
     if urls.len() == 0 { urls.push("") }
     r.job.url = urls[0].clone()
     check_job(r.job)?
@@ -189,7 +279,7 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs } fails { 
     if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
     let width = number(m, "concurrency", 4, 1, 64)?
     let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
-    Batch { job: move r.job, urls, output, synced: has(m, "sync"), json, width }
+    Batch { job: move r.job, urls, output, synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
 }
 
 priv fn page_exit(kind: FailKind) -> u8 {
@@ -202,21 +292,45 @@ priv fn page_exit(kind: FailKind) -> u8 {
     }
 }
 
+priv fn status_note(status: u32) -> str { "the site answered $status" }
+
+/// A page that loaded, but that `--fail` counts as failed for its HTTP status. Pages without one have 0 or 200.
+priv fn refused_page(b: Batch, o: Output) -> bool { b.fail_http && o.ok() && o.status >= 400 }
+
+priv fn emit_batch(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    // Each file is independent. A broken stdout stream still ends the batch.
+    if b.output == "-" { return emit(b, n, move o)? }
+    let code = page_exit(if refused_page(b, o) { .HttpStatus } else { o.fail })
+    emit(b, n, move o) catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("blood-browser: I/O error: $kind $path")
+            std.num.max(code, 3)
+        }
+    }
+}
+
 priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    if refused_page(b, o) {
+        o.fail = .HttpStatus
+        o.message = status_note(o.status)
+    }
     let code = page_exit(o.fail)
+    let asked: view str = b.urls[n - 1]
     if !b.json {
+        if o.status >= 400 && !(o.fail is .HttpStatus) { std.sys.Stdio.eprintln("blood-browser: page $n: ${status_note(o.status)}") }
         for note in o.notes {
             if note == "page did not settle" { std.sys.Stdio.eprintln("blood-browser: $note") }
         }
         let pending = pending_request_note(o.pending_requests)
         if pending != "" { std.sys.Stdio.eprintln("blood-browser: $pending") }
+        if cut_short(b.job, o) { std.sys.Stdio.eprintln("blood-browser: page $n: ${web.CUT_NOTE}") }
     }
     if code != 0 {
-        std.sys.Stdio.eprintln("blood-browser: page $n: ${fail_code(o.fail)}: ${o.message}")
+        std.sys.Stdio.eprintln("blood-browser: page $n: ${fail_code(o.fail)}: ${o.message}${address_note(asked)}")
         if !b.json { return code }
     }
-    let data = if !o.ok() { std.bytes.Bytes.into_vec(error_body(fail_code(o.fail), o.message, "$n")) }
-        else if b.json { std.bytes.Bytes.into_vec(output_json(o, "$n")) }
+    let data = if !o.ok() { std.bytes.Bytes.into_vec(failed_json(o, "$n", asked)) }
+        else if b.json { std.bytes.Bytes.into_vec(output_json(o, "$n", asked)) }
         else { std.mem.take(mut o.body) }
     if b.output == "-" {
         std.sys.Stdio.write_out(data)?
@@ -231,9 +345,20 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
     code
 }
 
+/// Whether the end of the page is missing from the result. Text, Markdown and the like are read from the document,
+/// so they are complete even if a script had such a page laid out.
+priv fn cut_short(job: Job, o: Output) -> bool {
+    let laid_out = match job.what {
+        .Screenshot | .Pdf | .Evaluate => true
+        .Render => job.outputs.is_empty() || job.outputs.contains(.Screenshot) || job.outputs.contains(.Evaluate)
+        _ => false
+    }
+    laid_out && o.notes.any({ note => note == web.CUT_NOTE })
+}
+
 /// A bare URL needs neither the option grammar nor a copy of the arguments.
 /// Use the ordinary validations and job defaults, including for errors.
-priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs } fails { ApiError, cli.Usage, std.sys.IoError } {
+priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, cli.Usage, std.sys.IoError } {
     if args.len() == 2 && !args[1].starts_with("-") {
         let job = Job { what, url: tidy_url(args[1])?, native_depth: NATIVE_DEPTH }
         check_job(job)?
@@ -248,7 +373,8 @@ priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs } fa
         b.job.session_jar = .Some([])
         if std.sys.Fs.exists(jar)? {
             let bytes = std.sys.Fs.read(jar)?
-            b.job.session_jar = .Some(std.json.decode_bytes<Vec<net.Cookie>>(bytes) ?? fail bad("invalid cookie jar"))
+            let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+            b.job.session_jar = .Some(std.json.decode_bytes<Vec<net.Cookie>>(bytes[start..]) ?? fail bad("invalid cookie jar"))
         }
     }
     b.jar = move jar
@@ -328,7 +454,7 @@ priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
     c.page.clone()
 }
 
-priv fn command(args: Vec<str>, entered: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
+priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
     let cmd = args.get(0) ?? "help"
     match cmd {
         "version" | "--version" | "-V" => { std.sys.Stdio.write_out("blood-browser $VERSION\n")?; return 0 }
@@ -338,19 +464,21 @@ priv fn command(args: Vec<str>, entered: u64) -> u8 needs { std.sys.Host, std.ta
         }
         "reference" => { std.sys.Stdio.write_out(reference_json())?; return 0 }
         "doctor" => return doctor()?
-        "help" | "--help" | "-h" => { let _ = cli.matches(page_spec(), ["--help"])?; return 0 }
+        "help" | "--help" | "-h" => { let _ = cli.matches(page_spec_with_intro(color_help()), ["--help"])?; return 0 }
         _ => ()
     }
     let what = what_of(cmd) ?? fail bad("unknown command: $cmd")
-    run_batch(parse_batch(what, args)?, entered)?
+    let batch = parse_batch(what, args)?
+    maybe_offer_update(args, !batch.json && batch.urls.len() == 1)
+    run_batch(batch, entered)?
 }
 
-priv fn run_batch(b: Batch, entered: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
+priv fn run_batch(b: Batch, entered: u64) -> u8 needs { jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
     let jar: view str = b.jar
     if b.urls.len() == 1 {
         let setup_us = (std.perf.now_ns() - entered) / 1000
-        let out = render(b.job)
-        if out.ok() && !jar.is_empty() {
+        let out = render_cli(b.job)
+        if out.ok() && !refused_page(b, out) && !jar.is_empty() {
             let .Some(cookies) = out.session_jar else { fail bad("could not save cookie jar") }
             let f = std.sys.AtomicFile.create(jar, 384)?
             f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch {
@@ -377,7 +505,7 @@ priv fn run_batch(b: Batch, entered: u64) -> u8 needs { std.sys.Host, std.tasks.
             let deadline = std.perf.now_ns() + job.timeout_ms * 1_000_000
             let out = render(job)
             if std.perf.now_ns() >= deadline { out = Output.failed(.Timeout, "page deadline exceeded") }
-            code = std.num.max(code, emit(b, i + 1, move out)?)
+            code = std.num.max(code, emit_batch(b, i + 1, move out)?)
         }
         return code
     }

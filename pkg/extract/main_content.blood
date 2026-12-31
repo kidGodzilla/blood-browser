@@ -6,6 +6,8 @@ priv fn noise(d: dom.Document, n: base.NodeId) -> bool {
     if a == base.atom.NAV || a == base.atom.ASIDE || a == base.atom.FOOTER { return true }
     let role: view str = attr_or(d, n, base.atom.ROLE)
     if role == "navigation" || role == "complementary" || role == "contentinfo" || role == "banner" { return true }
+    // A heading is content whatever it is called: Docusaurus puts "anchorTargetStickyNavbar" on every one.
+    if a.ix >= base.atom.H1.ix && a.ix <= base.atom.H6.ix { return false }
     for key in [base.atom.ID, base.atom.CLASS] {
         let v = std.text.ascii_lower_str(base.own(attr_or(d, n, key)))
         if v.is_empty() { continue }

@@ -50,7 +50,8 @@ priv fn index_fast(mut rt: Runtime, obj: Value, key: Value) -> Value {
             return if p.flags & ACCESSOR == 0 { rt.val(rt.slot_at(at, shape, p.slot)) } else { EMPTY }
         }
         at = rt.shapes[shape].proto
-        if at == 0 { return UNDEFINED }
+        // A document may have an element of that name.
+        if at == 0 { return if rt.kind_of(o) == CLASS_HOST { EMPTY } else { UNDEFINED } }
     }
     EMPTY
 }

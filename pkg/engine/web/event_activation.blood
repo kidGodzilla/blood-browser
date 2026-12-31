@@ -30,6 +30,7 @@ priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation {
     let a = Activation { node: n }
     if !rt.host.doc.is_element(n, base.atom.INPUT) { return a }
     let t = input_type(rt.host.doc, n)
+    if t == "image" { note_spot(mut rt, h, n) }
     if !(t is "checkbox" | "radio") { return a }
     a.checkable = true
     a.old = HTMLInputElement_checked(rt.host.doc, n)
@@ -43,6 +44,25 @@ priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation {
     if a.toggle { HTMLInputElement_set_checked(mut rt.host.doc, n, !a.old) }
     if t == "checkbox" { HTMLInputElement_set_indeterminate(mut rt, n, false) }
     a
+}
+
+/// An image button sends where it was clicked. A click from the keyboard or a script is at its corner.
+priv fn note_spot(mut rt: js.Runtime, h: Handle, n: base.NodeId) {
+    let x = 0i32
+    let y = 0i32
+    if field_or(mut rt, h, "pointerId", js.Value.int(0)) != js.Value.int(-1) {
+        let b = fresh_box(mut rt.host, n)
+        // As the button itself sees the point, whatever transforms are around it.
+        if b != layout.NONE && turned_back(box_matrix(rt.host, b, layout.NONE)) is .Some(back) {
+            let at = back.apply(MouseEvent_x(mut rt, h).as_num().to_f32(), MouseEvent_y(mut rt, h).as_num().to_f32())
+            let edge = rt.host.view.tree.boxes[b].border
+            x = (at.x - edge.l).to_i32()
+            y = (at.y - edge.t).to_i32()
+        }
+    }
+    let i = field_ix(mut rt.host, n)
+    rt.host.html_api.data[i].spot_x = x
+    rt.host.html_api.data[i].spot_y = y
 }
 
 priv fn input_changed(mut rt: js.Runtime, n: base.NodeId) {
@@ -69,7 +89,7 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
     if svg_link(rt.host.doc, n) {
         let link = SVGURIReference_link(rt.host.doc, n)
         if rt.host.resolve(link) is .Some(url) {
-            if trusted && opens_tab(rt) && url.starts_with("http") { open_apart(mut rt.host, url, false, "", true); return }
+            if trusted && opens_tab(rt) && url.starts_with("http") { let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone()); open_apart(mut rt.host, url, false, "", true, policy); return }
             if !follow_elsewhere(mut rt, n, url) { input_follow(mut rt, url, n, trusted) }
         }
         return
@@ -84,7 +104,9 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
         }
         "label" => {
             let control = HTMLLabelElement_control(rt.host.doc, n)
-            if control.is_some() && !rt.host.doc.has_attr(control, base.atom.DISABLED) {
+            // An `<output>`, `<meter>` or `<progress>` can't be disabled, so a fieldset doesn't matter to it.
+            let off = click_disabled(rt.host.doc, control) || html_custom_control(rt.host.doc, control) && control_disabled(rt.host.doc, control)
+            if control.is_some() && !off {
                 HTMLOrSVGOrMathMLElement_focus(mut rt, control, FocusOptions {})
                 synthetic_click(mut rt, control, trusted)
             }
@@ -119,7 +141,7 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
                     rt.host.tools.downloads.push((url.clone(), base.own(ha(rt.host.doc, n, "download")), move snapshot))
                     return
                 }
-                if trusted && opens_tab(rt) && url.starts_with("http") { open_apart(mut rt.host, url, false, "", true); return }
+                if trusted && opens_tab(rt) && url.starts_with("http") { let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone()); open_apart(mut rt.host, url, false, "", true, policy); return }
                 if follow_elsewhere(mut rt, n, url) { return }
                 input_follow(mut rt, url, n, trusted)
             }
@@ -137,7 +159,12 @@ priv fn middle_click(mut rt: js.Runtime, on: base.NodeId) {
     let n = on
     while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = rt.host.doc.at(n).parent }
     if n.is_none() || !rt.host.tools.on { return }
-    if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) { if url.starts_with("http") { open_apart(mut rt.host, url, false, "", true) } }
+    if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
+        if url.starts_with("http") {
+            let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone())
+            open_apart(mut rt.host, url, false, "", true, policy)
+        }
+    }
 }
 
 pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool) {
@@ -164,7 +191,9 @@ priv fn input_follow(mut rt: js.Runtime, url: str, source: base.NodeId, user: bo
         // The event for a download has been.
         if !rt.host.doc.has_attr(source, base.atom.DOWNLOAD) && !(navigate_turn(mut rt, ask) ?? false) { return }
         // Navigation replaces the runtime. Never start it on a listener's stack.
-        rt.host.events.navigation = .Some((base.own(url), .None))
+        let policy = navigation_referrer_policy(rt.host.doc, source, rt.host.view.referer_policy.clone())
+        let from = NavigationSource { doc: rt.host.at, url: rt.host.doc.url.clone(), policy }
+        rt.host.events.navigation = .Some((base.own(url), from))
         rt.host.view.arrival = .Auto
         rt.host.view.initiator = rt.host.at
     }
@@ -197,15 +226,26 @@ priv fn input_close_dialog(mut rt: js.Runtime, n: base.NodeId) {
 /// Several changes before the task runs share a single notification, from
 /// the first old state to the current one. This includes detached details.
 priv fn queue_details(mut rt: js.Runtime, n: base.NodeId, was_open: bool) {
-    if !rt.host.doc.is_element(n, base.atom.DETAILS) || rt.host.events.details.contains(n.ix) { return }
+    if !rt.host.doc.is_element(n, base.atom.DETAILS) || rt.host.events.details.contains(n.ix) || rt.host.view.scripts.unfolded.contains(n.ix) { return }
     rt.host.events.details.insert(n.ix, was_open)
     rt.host.schedule(.Details, n.ix, 0, false)
 }
 
 priv fn notify_details(mut rt: js.Runtime, ix: u32) {
-    let .Some(was_open) = rt.host.events.details.remove(ix) else { return }
+    let changed = rt.host.events.details.remove(ix)
+    let fresh = rt.host.view.scripts.unfolded.contains(ix)
+    if fresh { rt.host.view.scripts.unfolded.retain { x => x != ix } }
+    let was_open = changed ?? false
+    if changed.is_none() && !fresh { return }
     if ix >= rt.host.doc.nodes.len() { return }
     let node = base.NodeId { ix }
+    // Fragment parsing can put the node in a template after queuing its task.
+    if in_template(rt.host, node) {
+        if fresh { let _ = rt.host.view.scripts.template_details.insert(ix) }
+        return
+    }
+    // A detached toggle also satisfies any notification deferred by a template.
+    let _ = rt.host.view.scripts.template_details.remove(ix)
     let open = rt.host.doc.has_attr(node, base.atom.OPEN)
     let h = ToggleEvent_new(mut rt, "toggle", ToggleEventInit {
         old_state: if was_open { "open" } else { "closed" }, new_state: if open { "open" } else { "closed" }

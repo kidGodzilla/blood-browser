@@ -41,6 +41,30 @@ t('addInitScript', async ({ page, context, base, eq }) => { await context.addIni
 t('setContent and content', async ({ page, eq, ok }) => { await page.setContent('<h1>one</h1>'); eq(await page.textContent('h1'), 'one'); ok((await page.content()).includes('<h1>one</h1>')); await page.setContent('<h2>two</h2>'); eq(await page.textContent('h2'), 'two'); });
 t('setContent loads subresources', async ({ page, base, eq }) => { await page.goto(base + '/'); await page.setContent(`<link rel=stylesheet href="${base}/style.css"><p id=p>x</p>`); eq(await page.$eval('#p', e => getComputedStyle(e).fontSize), '20px'); });
 t('addScriptTag and addStyleTag', async ({ page, base, eq }) => { await page.goto(base + '/'); await page.addScriptTag({ url: '/script.js' }); eq(await page.evaluate(() => fromScript), 7); await page.addStyleTag({ content: 'h1{color:rgb(4,5,6)}' }); eq(await page.$eval('h1', e => getComputedStyle(e).color), 'rgb(4, 5, 6)'); });
+t('a click that calls location.assign waits for the page it opens', async ({ page, base, eq }) => { await page.goto(base + '/'); await page.evaluate(() => { const b = document.createElement('button'); b.id = 'go'; b.textContent = 'Go'; b.onclick = () => location.assign('/slow?ms=300'); document.body.append(b); }); await page.click('#go'); eq(page.url(), base + '/slow?ms=300'); eq(await page.title(), 'Slow'); });
+t('a script click announces the child frame it navigates', async ({ page, context, base, eq }) => {
+  await page.goto(base + '/');
+  await page.setContent('<iframe src="/"></iframe>');
+  const child = page.frames()[1];
+  await child.evaluate(() => {
+    const b = document.createElement('button');
+    b.id = 'go';
+    b.textContent = 'Go';
+    b.onclick = () => location.assign('/slow?ms=300');
+    document.body.prepend(b);
+  });
+  const session = await context.newCDPSession(page);
+  await session.send('Page.enable');
+  const { frameTree } = await session.send('Page.getFrameTree');
+  const events = [];
+  session.on('Page.frameRequestedNavigation', e => events.push([e.frameId, e.reason, e.url, e.disposition]));
+  // Playwright's click barrier only waits for main-frame navigations.
+  await Promise.all([child.waitForURL(base + '/slow?ms=300'), child.click('#go')]);
+  eq(events, [[frameTree.childFrames[0].frame.id, 'scriptInitiated', base + '/slow?ms=300', 'currentTab']]);
+  eq(await child.title(), 'Slow');
+  await session.detach();
+  eq(page.url(), base + '/');
+});
 
 // Evaluation
 t('evaluate returns structured values', async ({ page, eq, ok }) => { eq(await page.evaluate(() => ({ a: [1, { b: 'c' }], d: null })), { a: [1, { b: 'c' }], d: null }); eq(await page.evaluate(() => undefined), undefined); ok((await page.evaluate(() => new Date(5))).getTime() === 5); });
@@ -69,6 +93,7 @@ t('waitForSelector states', async ({ page }) => { await page.setContent('<p id=a
 t('waitForFunction', async ({ page, eq }) => { await page.evaluate(() => { setTimeout(() => { window.v = 3; }, 50); }); eq(await (await page.waitForFunction(() => window.v)).jsonValue(), 3); });
 t('a locator times out with a log', async ({ page, ok }) => { const e = await page.locator('.none').click({ timeout: 200 }).catch(e => e); ok(/Timeout 200ms exceeded/.test(e.message) && /waiting for locator/.test(e.message), e.message); });
 t('boundingBox', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq(await page.locator('#box').boundingBox(), { x: 30, y: 40, width: 100, height: 50 }); });
+t('boundingBox of text in a scrolled box', async ({ page, eq }) => { await page.setContent(`<div id=box style="width:200px;overflow:hidden;white-space:nowrap"><span id=text>${'scrolled text '.repeat(10)}</span></div>`); await page.$eval('#box', e => { e.scrollLeft = 150; }); const b = await page.locator('#text').boundingBox(); eq(Math.round(b.x), await page.$eval('#text', e => Math.round(e.getBoundingClientRect().x))); });
 t('getAttribute, innerHTML, inputValue', async ({ page, base, eq }) => { await page.goto(base + '/form'); eq(await page.getAttribute('#email', 'placeholder'), 'you@example.com'); await page.fill('#name', 'q'); eq(await page.inputValue('#name'), 'q'); await page.goto(base + '/'); eq(await page.innerHTML('ul'), '<li>a</li><li>b</li><li>c</li>'); });
 
 // Actions
@@ -141,6 +166,7 @@ t('submit a form', async ({ page, base, ok }) => { await page.goto(base + '/form
 t('focus and blur', async ({ page, base, eq }) => { await page.goto(base + '/form'); await page.focus('#name'); eq(await page.evaluate(() => document.activeElement.id), 'name'); await page.locator('#name').blur(); eq(await page.evaluate(() => document.activeElement.tagName), 'BODY'); });
 t('setInputFiles', async ({ page, base, eq }) => { await page.goto(base + '/form'); await page.setInputFiles('#file', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hey') }); eq(await page.$eval('#file', async e => [e.files[0].name, await e.files[0].text()]), ['a.txt', 'hey']); fs.writeFileSync('/tmp/cdp-up2.txt', 'disk'); await page.setInputFiles('#file', '/tmp/cdp-up2.txt'); eq(await page.$eval('#file', e => e.files[0].text()), 'disk'); });
 t('dispatchEvent', async ({ page, base, eq }) => { await page.goto(base + '/button'); await page.dispatchEvent('#b', 'click'); eq(await page.textContent('#b'), 'clicked 1'); });
+t('click a long name that its box cuts off', async ({ page, eq }) => { await page.setContent(`<div style="display:flex;width:600px"><a id=name href="#" style="display:block;max-width:200px;overflow:hidden;white-space:nowrap" onclick="this.dataset.hit=1;return false"><span id=text>${'a long file name '.repeat(8)}</span></a><button style="width:300px">next</button></div>`); await page.click('#text', { timeout: 3000 }); eq(await page.getAttribute('#name', 'data-hit'), '1'); });
 
 // Pictures
 t('screenshot', async ({ page, base, eq }) => { await page.setViewportSize({ width: 400, height: 250 }); await page.goto(base + '/boxes'); eq(size(await page.screenshot()), [400, 250]); });
@@ -201,6 +227,72 @@ t('pdf outline is opt-in per print', async ({ page, context, eq }) => {
     const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true, ...options });
     const pdf = Buffer.from(data, 'base64').toString('latin1');
     eq(/\/Outlines\s+\d+\s+0\s+R/.test(pdf), !!options.generateDocumentOutline);
+  }
+});
+t('pdf text structure is opt-in per print', async ({ page, context, eq }) => {
+  await page.setContent('<h1>Introduction</h1><p>A <strong>small</strong> example.</p>');
+  const session = await context.newCDPSession(page);
+  for (const generateTaggedPDF of [true, false]) {
+    const { data } = await session.send('Page.printToPDF', { generateTaggedPDF });
+    const pdf = Buffer.from(data, 'base64').toString('latin1');
+    eq(/\/StructTreeRoot\s+\d+\s+0\s+R/.test(pdf), generateTaggedPDF);
+    eq(/\/StructParents\s+0\b/.test(pdf), generateTaggedPDF);
+    eq(/\/ParentTree\s+\d+\s+0\s+R/.test(pdf), generateTaggedPDF);
+    eq((pdf.match(/\/S\s*\/P\b/g) || []).length, generateTaggedPDF ? 1 : 0);
+    eq((pdf.match(/\/S\s*\/H1\b/g) || []).length, generateTaggedPDF ? 1 : 0);
+  }
+});
+t('pdf text structure follows the selected pages', async ({ page, context, eq }) => {
+  await page.setContent('<h1>First</h1><h2 style="break-before:page">Second</h2>');
+  const session = await context.newCDPSession(page);
+  const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true, pageRanges: '2' });
+  const pdf = Buffer.from(data, 'base64').toString('latin1');
+  eq(/\/S\s*\/H1\b/.test(pdf), false);
+  eq(/\/S\s*\/H2\b/.test(pdf), true);
+  eq(/\/StructParents\s+0\b/.test(pdf), true);
+});
+t('pdf text structure groups table rows and cells', async ({ page, context, eq }) => {
+  await page.setContent('<h1>Invoice</h1><table><tr><th>Item<th>Cost<tr><td>Usage<td><b>30</b>.10</table>');
+  const session = await context.newCDPSession(page);
+  const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true });
+  const pdf = Buffer.from(data, 'base64').toString('latin1');
+  eq((pdf.match(/\/S\s*\/Table\b/g) || []).length, 1);
+  eq((pdf.match(/\/S\s*\/TR\b/g) || []).length, 2);
+  eq((pdf.match(/\/S\s*\/TH\b/g) || []).length, 2);
+  eq((pdf.match(/\/S\s*\/TD\b/g) || []).length, 2);
+});
+t('pdf text structure keeps the empty first cell under its header', async ({ page, context, eq }) => {
+  await page.setContent('<table><tr><th>Item<th>Cost<tr><td></td><td>$30</td></tr></table>');
+  const session = await context.newCDPSession(page);
+  const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true });
+  const pdf = Buffer.from(data, 'base64').toString('latin1');
+  eq((pdf.match(/\/S\s*\/TD\b/g) || []).length, 2);
+  eq((pdf.match(/\/Type\s*\/MCR\b/g) || []).length, 3);
+});
+t('pdf text structure uses resolved row and column spans', async ({ page, context, eq }) => {
+  await page.setContent('<table><thead><tr><th colspan="2">Amounts</thead><tbody><tr><td rowspan="0">Cost<td>1<tr><td>2</tbody></table>');
+  const session = await context.newCDPSession(page);
+  const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true });
+  const pdf = Buffer.from(data, 'base64').toString('latin1');
+  eq((pdf.match(/\/ColSpan\s+2\b/g) || []).length, 1);
+  eq((pdf.match(/\/RowSpan\s+2\b/g) || []).length, 1);
+});
+t('pdf text structure keeps an ellipsized heading', async ({ page, context, eq }) => {
+  await page.setContent('<h1 style="width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Visible title with a long hidden tail</h1>');
+  const session = await context.newCDPSession(page);
+  const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true });
+  const pdf = Buffer.from(data, 'base64').toString('latin1');
+  eq((pdf.match(/\/S\s*\/H1\b/g) || []).length, 1);
+});
+t('pdf text structure counts only emitted rows in a row span', async ({ page, context, eq }) => {
+  const session = await context.newCDPSession(page);
+  for (const span of [2, 3]) {
+    await page.setContent(`<table><tr><th rowspan="${span}">Group</th><td>A</td></tr>
+      <tr><td style="height:24px"></td></tr><tr><td>B</td><td>C</td></tr></table>`);
+    const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true });
+    const pdf = Buffer.from(data, 'base64').toString('latin1');
+    eq((pdf.match(/\/S\s*\/TR\b/g) || []).length, 2);
+    eq((pdf.match(/\/RowSpan\s+\d+/g) || []), span === 2 ? [] : ['/RowSpan 2']);
   }
 });
 
@@ -332,6 +424,23 @@ t('a CDP session', async ({ page, context, eq }) => { const s = await context.ne
 t('evaluate many times', async ({ page, eq }) => { let n = 0; for (let i = 0; i < 100; i++) n += await page.evaluate(x => x, i); eq(n, 4950); });
 t('viewport size', async ({ page, eq }) => { eq(await page.evaluate(() => [innerWidth, innerHeight, screen.width]), [1280, 720, 1280]); await page.setViewportSize({ width: 600, height: 400 }); eq(await page.evaluate(() => innerWidth), 600); });
 t('a page keeps a clock', async ({ page, ok }) => { const a = await page.evaluate(() => performance.now()); await page.waitForTimeout(30); ok(await page.evaluate(() => performance.now()) - a >= 25); });
+t('Animation.setPlaybackRate runs the same animation to completion', async ({ page, context, eq }) => {
+  await page.setContent('<style>@keyframes slide{from{transform:translateX(300px)}to{transform:none}}#a{animation:slide 10s linear}</style><div id=a>a</div>');
+  const s = await context.newCDPSession(page);
+  await s.send('Animation.enable');
+  eq(await page.evaluate(async () => {
+    window.motion = document.querySelector('#a').getAnimations()[0];
+    await motion.ready;
+    return motion.playState;
+  }), 'running');
+  await s.send('Animation.setPlaybackRate', { playbackRate: 1000 });
+  for (const params of [{}, { playbackRate: '1000' }]) {
+    const rejected = await s.send('Animation.setPlaybackRate', params).then(() => false, () => true);
+    eq(rejected, true);
+  }
+  eq(await s.send('Animation.getPlaybackRate'), { playbackRate: 1000 });
+  eq(await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(motion.playState))))), 'finished');
+});
 
 // Wider ground
 t('download by attachment', async ({ page, base, eq }) => { await page.goto(base + '/downloads'); const [d] = await Promise.all([page.waitForEvent('download'), page.click('#att')]); eq(d.suggestedFilename(), 'data.bin'); eq([...fs.readFileSync(await d.path())], [0, 1, 2, 250, 251]); eq(page.url(), base + '/downloads'); });
@@ -360,6 +469,7 @@ t('triple-click a flex item inside an editable link', async ({ page, eq }) => {
 });
 t('file chooser', async ({ page, base, eq }) => { fs.writeFileSync('/tmp/cdp-choose2.txt', 'chosen'); await page.goto(base + '/form'); const [c] = await Promise.all([page.waitForEvent('filechooser'), page.click('#file')]); await c.setFiles('/tmp/cdp-choose2.txt'); eq(await page.$eval('#file', e => e.files[0].name), 'cdp-choose2.txt'); });
 t('dragTo', async ({ page, base, eq }) => { await page.goto(base + '/drag'); await page.locator('#src').dragTo(page.locator('#dst')); eq(await page.textContent('#dst'), 'cargo'); });
+t('drag of what a mousedown handler makes draggable', async ({ page, eq }) => { await page.setContent(`<div id=a style="width:80px;height:40px">a</div><div id=b style="width:80px;height:40px">b</div><script>window.log = []; addEventListener('mousedown', e => { e.target.draggable = true }); addEventListener('dragover', e => e.preventDefault()); for (const k of ['dragstart', 'drop', 'dragend']) addEventListener(k, e => log.push(k + ' ' + e.target.id))</script>`); await page.dragAndDrop('#a', '#b'); eq(await page.evaluate(() => log), ['dragstart a', 'drop b', 'dragend a']); });
 t('a cross-origin frame', async ({ page, base, eq }) => { await page.goto(base + '/cross'); const f = page.frameLocator('#far'); await f.locator('button').click(); eq(await f.locator('body').getAttribute('data-hit'), '1'); });
 t('WebSocket events', async ({ page, base, eq }) => { const [w] = await Promise.all([page.waitForEvent('websocket'), page.goto(base + '/socket')]); const m = await w.waitForEvent('framereceived'); eq(m.payload, 'echo ping'); });
 t('worker response CSP controls imports and their redirects', async ({ page, eq }) => {
@@ -429,6 +539,91 @@ t('worker response CSP controls imports and their redirects', async ({ page, eq 
     for (const server of [site, outside]) { server.close(); server.closeAllConnections(); }
   }
 });
+for (const setup of ['new', 'deleted store', 'controller restore', 'resizable buffer']) {
+  t('IndexedDB: a page and a worker alternate writes / ' + setup, async ({ page, context, base, eq }) => {
+    // Restore into a new target before either of its two connections writes.
+    if (setup === 'controller restore') {
+      const seed = page;
+      await seed.goto(base + '/');
+      await seed.evaluate(() => new Promise((resolve, reject) => {
+        const r = indexedDB.open('shared', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('rows');
+        r.onsuccess = () => { r.result.close(); resolve(); };
+        r.onerror = () => reject(r.error);
+      }));
+      page = await context.newPage();
+    }
+    await page.goto(base + '/');
+    const result = await page.evaluate(async setup => {
+      // The worker and page must both hold connections. Start each step
+      // only after the previous commit (not just the request's success).
+      const source = `
+        const open = deleted => new Promise((resolve, reject) => {
+          const r = indexedDB.open('shared', 1);
+          r.onupgradeneeded = () => {
+            if (deleted) r.result.createObjectStore('discard');
+            r.result.createObjectStore('rows');
+            if (deleted) r.result.deleteObjectStore('discard');
+          };
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const step = (db, key, value = key) => new Promise((resolve, reject) => {
+          const tx = db.transaction('rows', key ? 'readwrite' : 'readonly');
+          const s = tx.objectStore('rows');
+          if (key) s.put(value, key);
+          const keys = s.getAllKeys();
+          tx.oncomplete = () => resolve(keys.result);
+          tx.onabort = () => reject(tx.error);
+        });`;
+      const { open, step } = new Function(source + 'return { open, step }')();
+      const db = await open(setup === 'deleted store');
+      const url = URL.createObjectURL(new Blob([source + `
+        let db;
+        onmessage = async e => {
+          db ??= await open();
+          postMessage(await step(db, e.data));
+        };`], { type: 'text/javascript' }));
+      const worker = new Worker(url);
+      const ask = key => new Promise((resolve, reject) => {
+        worker.onmessage = e => resolve(e.data);
+        worker.onerror = e => reject(Error(e.message));
+        worker.postMessage(key);
+      });
+      try {
+        if (setup === 'controller restore') await ask('');
+        let value = 'a';
+        if (setup === 'resizable buffer') {
+          const buf = new ArrayBuffer(4, { maxByteLength: 16 });
+          value = { buf, tracking: new Uint8Array(buf, 1), fixed: new Uint8Array(buf, 1, 3), view: new DataView(buf, 1) };
+          value.tracking[0] = 42;
+        }
+        await step(db, 'a', value);
+        const first = await ask('b'), seen = await step(db);
+        let lengths = [];
+        if (setup === 'resizable buffer') {
+          const { buf, tracking, fixed, view } = await new Promise((resolve, reject) => {
+            const tx = db.transaction('rows');
+            const r = tx.objectStore('rows').get('a');
+            tx.oncomplete = () => resolve(r.result);
+            tx.onabort = () => reject(tx.error);
+          });
+          if (buf.resizable) buf.resize(9);
+          lengths = [buf.maxByteLength, tracking.length, fixed.length, view.byteLength, tracking[0]];
+        }
+        await step(db, 'c');
+        const second = await ask('d');
+        db.close();
+        const reopened = await open();
+        try { return { keys: [first, seen, second, await step(reopened)], lengths }; }
+        finally { reopened.close(); }
+      } finally { db.close(); worker.terminate(); URL.revokeObjectURL(url); }
+    }, setup);
+    if (setup === 'resizable buffer') eq(result.lengths, [16, 8, 3, 8, 42]);
+    eq(result.keys, [['a', 'b'], ['a', 'b'], ['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'd']]);
+  });
+}
+
 t('a page with a worker', async ({ page, base }) => { await page.goto(base + '/worker'); await page.getByText('worker says 40').waitFor(); });
 t('a single-page app', async ({ page, base, eq }) => { await page.goto(base + '/spa'); await page.getByRole('link', { name: 'A' }).click(); await page.waitForURL('**/spa/a'); eq(await page.textContent('#view'), 'at /spa/a'); });
 t('a device', async ({ browser, base, eq }) => { const c = await browser.newContext({ viewport: { width: 390, height: 700 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, userAgent: 'Phone/2' }); const p = await c.newPage(); await p.goto(base + '/button'); await p.tap('#b'); eq(await p.textContent('#b'), 'clicked 1'); eq(await p.evaluate(() => navigator.maxTouchPoints > 0), true); await c.close(); });
