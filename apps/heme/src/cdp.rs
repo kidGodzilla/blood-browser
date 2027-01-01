@@ -1240,6 +1240,24 @@ fn cdp_loop(
                                             json!({}),
                                             ReplyTag::Ignore,
                                         );
+                                        // A person drives Heme. Over CDP the engine reports
+                                        // `navigator.webdriver`, and sites such as DuckDuckGo
+                                        // then refuse to serve results.
+                                        wire.send(
+                                            Some(sid),
+                                            "Emulation.setAutomationOverride",
+                                            json!({ "enabled": false }),
+                                            ReplyTag::Ignore,
+                                        );
+                                        // The engine's service workers can fail to answer a
+                                        // fetch, which fails every request of the page they
+                                        // control (Google News after a reload). Go to the network.
+                                        wire.send(
+                                            Some(sid),
+                                            "Network.setBypassServiceWorker",
+                                            json!({ "bypass": true }),
+                                            ReplyTag::Ignore,
+                                        );
                                         wire.send(
                                             Some(sid),
                                             "Emulation.setDeviceMetricsOverride",
@@ -2069,6 +2087,13 @@ mod tests {
         );
         client.insert_text(&sid, &"x".repeat(2 * 1024 * 1024));
         assert_eq!(eval_result(&client, &sid, "t.value.length"), "2097152");
+    }
+
+    #[test]
+    fn a_page_does_not_see_an_automated_browser() {
+        let Some(client) = engine() else { return };
+        let (sid, _) = open_tab(&client, "<p>hi</p>");
+        assert_eq!(eval_result(&client, &sid, "navigator.webdriver"), "false");
     }
 
     #[test]
