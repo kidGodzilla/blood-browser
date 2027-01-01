@@ -132,6 +132,16 @@ pub enum EngineEvent {
     TargetClosed {
         target_id: String,
     },
+    /// The engine could not create or attach the tab's page.
+    TabFailed {
+        tab_id: u64,
+        error: String,
+    },
+    /// The engine could not give the page a framebuffer.
+    FramebufferFailed {
+        session_id: String,
+        error: String,
+    },
     /// The engine process went away; nothing further arrives from this client.
     EngineExited,
     Error(String),
@@ -359,6 +369,7 @@ impl BloodClient {
         let wake_fds = make_pipe().and_then(|(r, w)| {
             let (r, w) = unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) };
             set_nonblocking(rx_file.as_raw_fd())?;
+            set_nonblocking(tx_file.as_raw_fd())?;
             set_nonblocking(r.as_raw_fd())?;
             set_nonblocking(w.as_raw_fd())?;
             Ok((r, w))
@@ -376,6 +387,8 @@ impl BloodClient {
             tx: Some(tx_file),
             wake: wake_rx,
             framer: Framer::default(),
+            out: Vec::new(),
+            out_head: 0,
         };
 
         let client = Self {
@@ -428,7 +441,13 @@ impl BloodClient {
             }
         };
 
-        let (ws, _) = tungstenite::connect(&ws_url).map_err(|e| format!("ws connect: {e}"))?;
+        let ws = match tungstenite::connect(&ws_url) {
+            Ok((ws, _)) => ws,
+            Err(e) => {
+                reap(&mut child);
+                return Err(format!("ws connect: {e}"));
+            }
+        };
         if let tungstenite::stream::MaybeTlsStream::Plain(ref stream) = ws.get_ref() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
         }
@@ -437,10 +456,13 @@ impl BloodClient {
         let (ev_tx, rx) = mpsc::channel::<EngineEvent>();
         let transport = CdpTransport::WebSocket(ws);
 
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("heme-cdp".into())
             .spawn(move || cdp_loop(transport, req_rx, ev_tx, repaint_ctx))
-            .map_err(|e| format!("spawn cdp thread: {e}"))?;
+        {
+            reap(&mut child);
+            return Err(format!("spawn cdp thread: {e}"));
+        }
 
         Ok(Self { child, tx, rx })
     }
@@ -786,6 +808,10 @@ enum CdpTransport {
         tx: Option<File>,
         wake: File,
         framer: Framer,
+        /// Bytes the engine has not taken yet. Writing never blocks: an engine that is
+        /// itself blocked writing events would otherwise deadlock with this thread.
+        out: Vec<u8>,
+        out_head: usize,
     },
     #[cfg(not(unix))]
     WebSocket(tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>),
@@ -803,14 +829,15 @@ impl CdpTransport {
     fn send_text(&mut self, text: &str) -> bool {
         match self {
             #[cfg(unix)]
-            CdpTransport::Pipe { tx, .. } => {
-                let Some(f) = tx.as_mut() else {
+            CdpTransport::Pipe {
+                tx, out, out_head, ..
+            } => {
+                if tx.is_none() || out.len() - *out_head > MAX_MESSAGE_BYTES {
                     return false;
-                };
-                let mut framed = Vec::with_capacity(text.len() + 1);
-                framed.extend_from_slice(text.as_bytes());
-                framed.push(0);
-                f.write_all(&framed).is_ok()
+                }
+                out.extend_from_slice(text.as_bytes());
+                out.push(0);
+                self.flush()
             }
             #[cfg(not(unix))]
             CdpTransport::WebSocket(ws) => match ws.send(Message::Text(text.into())) {
@@ -826,11 +853,47 @@ impl CdpTransport {
         }
     }
 
+    /// Hand the engine as much queued output as it takes now. False once it takes none.
+    fn flush(&mut self) -> bool {
+        match self {
+            #[cfg(unix)]
+            CdpTransport::Pipe {
+                tx, out, out_head, ..
+            } => {
+                let Some(f) = tx.as_mut() else {
+                    return false;
+                };
+                while *out_head < out.len() {
+                    match f.write(&out[*out_head..]) {
+                        Ok(0) => return false,
+                        Ok(n) => *out_head += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return false,
+                    }
+                }
+                out.clear();
+                *out_head = 0;
+                true
+            }
+            #[cfg(not(unix))]
+            CdpTransport::WebSocket(_) => true,
+        }
+    }
+
     /// Sleep until the engine or the UI has something for the transport thread.
     fn wait(&mut self) {
         match self {
             #[cfg(unix)]
-            CdpTransport::Pipe { rx, wake, .. } => {
+            CdpTransport::Pipe {
+                rx,
+                wake,
+                tx,
+                out,
+                out_head,
+                ..
+            } => {
+                let unsent = *out_head < out.len();
                 let mut fds = [
                     libc::pollfd {
                         fd: rx.as_raw_fd(),
@@ -842,8 +905,14 @@ impl CdpTransport {
                         events: libc::POLLIN,
                         revents: 0,
                     },
+                    libc::pollfd {
+                        // poll skips a negative descriptor.
+                        fd: tx.as_ref().filter(|_| unsent).map_or(-1, |f| f.as_raw_fd()),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    },
                 ];
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, 1000) };
                 if ready > 0 && fds[1].revents != 0 {
                     let mut sink = [0u8; 256];
                     while matches!(wake.read(&mut sink), Ok(n) if n > 0) {}
@@ -934,6 +1003,9 @@ fn cdp_loop(
     );
 
     loop {
+        if !wire.transport.flush() {
+            wire.broken = true;
+        }
         // 1. Drain outbound UI requests.
         loop {
             let req = match req_rx.try_recv() {
@@ -1083,6 +1155,19 @@ fn cdp_loop(
                                             });
                                         }
                                     }
+                                    ReplyTag::CreateTarget { tab_id, .. }
+                                    | ReplyTag::AttachTarget { tab_id, .. } => {
+                                        let _ = ev_tx.send(EngineEvent::TabFailed {
+                                            tab_id,
+                                            error: msg.to_string(),
+                                        });
+                                    }
+                                    ReplyTag::AttachFramebuffer { session_id } => {
+                                        let _ = ev_tx.send(EngineEvent::FramebufferFailed {
+                                            session_id,
+                                            error: msg.to_string(),
+                                        });
+                                    }
                                     _ => {
                                         let _ = ev_tx.send(EngineEvent::Error(msg.to_string()));
                                     }
@@ -1122,6 +1207,12 @@ fn cdp_loop(
                                                 dark,
                                             },
                                         );
+                                    } else {
+                                        let _ = ev_tx.send(EngineEvent::TabFailed {
+                                            tab_id,
+                                            error: "the engine returned no target".into(),
+                                        });
+                                        woke_any = true;
                                     }
                                 }
                                 ReplyTag::AttachTarget {
@@ -1197,6 +1288,12 @@ fn cdp_loop(
                                             session_id: sid.to_string(),
                                         });
                                         woke_any = true;
+                                    } else {
+                                        let _ = ev_tx.send(EngineEvent::TabFailed {
+                                            tab_id,
+                                            error: "the engine returned no session".into(),
+                                        });
+                                        woke_any = true;
                                     }
                                 }
                                 ReplyTag::AttachFramebuffer { session_id } => {
@@ -1214,6 +1311,12 @@ fn cdp_loop(
                                             path: path.to_string(),
                                             slot_bytes,
                                             slots,
+                                        });
+                                        woke_any = true;
+                                    } else {
+                                        let _ = ev_tx.send(EngineEvent::FramebufferFailed {
+                                            session_id,
+                                            error: "the engine returned no file".into(),
                                         });
                                         woke_any = true;
                                     }
@@ -1916,6 +2019,57 @@ mod tests {
             result(ev).filter(|r| r == "after")
         });
         assert_eq!(leaked, None);
+    }
+
+    fn eval_result(client: &BloodClient, sid: &str, expr: &str) -> String {
+        client.eval_console(sid, expr);
+        wait_for(client, |ev| match ev {
+            EngineEvent::ConsoleLog { entry, .. } if entry.level == ConsoleLevel::Result => {
+                Some(entry.text.clone())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_typed_key_reaches_the_page_as_key_events_and_is_inserted_once() {
+        let Some(client) = engine() else { return };
+        let (sid, _) = open_tab(
+            &client,
+            "<input id=i><script>var seen='';             addEventListener('keydown',e=>seen+='d'+e.key);             addEventListener('keyup',e=>seen+='u'+e.key);i.focus()</script>",
+        );
+        for key in [("a", "KeyA", 65), (" ", "Space", 32)] {
+            client.dispatch_key(&sid, "rawKeyDown", key.0, key.1, key.2, "", 0, false);
+            client.insert_text(&sid, key.0);
+            client.dispatch_key(&sid, "keyUp", key.0, key.1, key.2, "", 0, false);
+        }
+        assert_eq!(
+            eval_result(&client, &sid, "i.value + '|' + seen"),
+            "a |dauad u "
+        );
+    }
+
+    #[test]
+    fn a_message_larger_than_the_pipe_buffer_is_delivered() {
+        let Some(client) = engine() else { return };
+        let (sid, _) = open_tab(
+            &client,
+            "<textarea id=t></textarea><script>t.focus()</script>",
+        );
+        client.insert_text(&sid, &"x".repeat(2 * 1024 * 1024));
+        assert_eq!(eval_result(&client, &sid, "t.value.length"), "2097152");
+    }
+
+    #[test]
+    fn a_refused_framebuffer_is_reported_for_its_page() {
+        let Some(client) = engine() else { return };
+        let (sid, _) = open_tab(&client, "<p>hi</p>");
+        client.reattach_framebuffer(&sid, 1 << 40, 3);
+        let failed = wait_for(&client, |ev| match ev {
+            EngineEvent::FramebufferFailed { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        });
+        assert_eq!(failed, sid);
     }
 }
 

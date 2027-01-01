@@ -37,6 +37,11 @@ cargo build --manifest-path apps/heme/Cargo.toml --release
 ```
 
 Override the engine binary path with `--bin /path/to/blood-browser` or `HEME_BLOOD_BIN`.
+Without either, Heme looks beside its own executable, then in the repository's `stage/bin`; never in the working directory.
+
+The profile is stored per user: `~/Library/Application Support/Heme` on macOS, `$XDG_DATA_HOME/Heme` on Linux, `%LOCALAPPDATA%\Heme` on Windows.
+
+A page may open one pop-up within five seconds of a click or key press; others are closed and named in the banner.
 
 ## Shortcuts
 

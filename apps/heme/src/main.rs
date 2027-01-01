@@ -108,22 +108,23 @@ fn find_blood_binary(explicit: Option<PathBuf>) -> PathBuf {
         if pb.exists() {
             return pb;
         }
+        eprintln!(
+            "heme: HEME_BLOOD_BIN={} does not exist; ignoring it",
+            pb.display()
+        );
     }
-    let candidates = [
-        PathBuf::from("stage/bin/blood-browser"),
-        PathBuf::from("../../stage/bin/blood-browser"),
-        PathBuf::from("../stage/bin/blood-browser"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return c;
-        }
-    }
+    // Only paths relative to this executable: the working directory may hold anyone's files.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("blood-browser");
-            if sibling.exists() {
-                return sibling;
+            let candidates = [
+                dir.join("blood-browser"),
+                // A cargo build inside the repository: apps/heme/target/<profile>/heme.
+                dir.join("../../../../stage/bin/blood-browser"),
+            ];
+            for c in candidates {
+                if c.exists() {
+                    return c;
+                }
             }
         }
     }
@@ -241,6 +242,8 @@ struct Tab {
     fps: f32,
     console: VecDeque<ConsoleEntry>,
     console_errors: usize,
+    /// The URL last reopened after a failed navigation; it is not reopened twice.
+    retried_url: Option<String>,
 }
 
 impl Tab {
@@ -277,7 +280,15 @@ struct HemeApp {
     last_click_pos: Pos2,
     click_count: i32,
     dialog: Option<JsDialog>,
+    /// Dialogs raised while another one is showing; each page waits for its answer.
+    dialog_queue: VecDeque<JsDialog>,
     dialog_input: String,
+    /// Buttons whose press the page received, so that it also gets the release.
+    held_buttons: u16,
+    /// The last click or key press sent to a page; a pop-up needs a recent one.
+    last_user_gesture: Option<Instant>,
+    /// The tab the strip last scrolled into view.
+    strip_active_id: u64,
     banner_error: Option<String>,
     clipboard: Option<arboard::Clipboard>,
     last_viewport_rect: Rect,
@@ -299,7 +310,7 @@ impl HemeApp {
         start_url: String,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let dark_mode = cc.egui_ctx.style().visuals.dark_mode;
-        let data_dir = std::env::temp_dir().join("heme-profile");
+        let data_dir = profile_dir();
         let client =
             BloodClient::launch(binary.clone(), Some(data_dir.clone()), cc.egui_ctx.clone())?;
         let mut app = Self {
@@ -320,7 +331,11 @@ impl HemeApp {
             last_click_pos: Pos2::ZERO,
             click_count: 0,
             dialog: None,
+            dialog_queue: VecDeque::new(),
             dialog_input: String::new(),
+            held_buttons: 0,
+            last_user_gesture: None,
+            strip_active_id: 0,
             banner_error: None,
             clipboard: arboard::Clipboard::new().ok(),
             last_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 780.0)),
@@ -387,6 +402,7 @@ impl HemeApp {
         }
         self.url_editing = false;
         self.focus_url = false;
+        self.viewport_focused = !self.console_editing;
         ctx.memory_mut(|m| m.surrender_focus(url_input_id()));
     }
 
@@ -459,6 +475,8 @@ impl HemeApp {
     fn mark_engine_exited(&mut self) {
         self.engine_dead = true;
         self.dialog = None;
+        self.dialog_queue.clear();
+        self.held_buttons = 0;
         self.context_menu = None;
         for tab in &mut self.tabs {
             tab.crashed = true;
@@ -486,6 +504,7 @@ impl HemeApp {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        tab.retried_url = None;
         if tab.crashed || tab.session_id.is_empty() {
             self.respawn_tab(self.active, target, ctx);
         } else {
@@ -500,15 +519,18 @@ impl HemeApp {
             return;
         }
         self.banner_error = None;
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        tab.retried_url = None;
         if tab.crashed || tab.session_id.is_empty() {
             let url = tab.url.clone();
             self.respawn_tab(self.active, url, ctx);
         } else {
             let sid = tab.session_id.clone();
             self.client.reload(&sid);
+            // A page surface that failed to attach is asked for again.
+            self.ensure_active_shm(ctx);
         }
     }
 
@@ -518,6 +540,7 @@ impl HemeApp {
         }
         let old = self.active;
         self.detach_tab_shm(old);
+        self.held_buttons = 0;
         self.active = new_idx;
         self.sync_url_bar_from_active(ctx);
         self.ensure_active_shm(ctx);
@@ -552,7 +575,8 @@ impl HemeApp {
             session_id: String::new(),
             url: url.clone(),
             title: String::new(),
-            loading: true,
+            // A blank tab is never navigated, so nothing would clear the flag.
+            loading: url != "about:blank",
             crashed: false,
             shm: None,
             shm_path: None,
@@ -574,6 +598,7 @@ impl HemeApp {
             fps: 0.0,
             console: VecDeque::with_capacity(64),
             console_errors: 0,
+            retried_url: None,
         });
         self.active = self.tabs.len() - 1;
         self.url_input = url;
@@ -606,7 +631,8 @@ impl HemeApp {
             session_id: String::new(),
             url: url.clone(),
             title,
-            loading: true,
+            // A pop-up may have finished loading before Heme attached.
+            loading: false,
             crashed: false,
             shm: None,
             shm_path: None,
@@ -628,9 +654,38 @@ impl HemeApp {
             fps: 0.0,
             console: VecDeque::with_capacity(64),
             console_errors: 0,
+            retried_url: None,
         });
         self.active = self.tabs.len() - 1;
-        self.url_input = url;
+        if !self.url_editing {
+            self.url_input = url;
+        }
+    }
+
+    fn show_dialog(&mut self, d: JsDialog) {
+        self.dialog_input = d.default_prompt.clone();
+        self.dialog = Some(d);
+    }
+
+    fn next_dialog(&mut self) {
+        if self.dialog.is_none() {
+            if let Some(d) = self.dialog_queue.pop_front() {
+                self.show_dialog(d);
+            }
+        }
+    }
+
+    /// Forget the dialogs of a page that is gone.
+    fn drop_dialogs_for(&mut self, session_id: &str) {
+        self.dialog_queue.retain(|d| d.session_id != session_id);
+        if self
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.session_id == session_id)
+        {
+            self.dialog = None;
+        }
+        self.next_dialog();
     }
 
     fn close_tab(
@@ -643,13 +698,7 @@ impl HemeApp {
             return;
         }
         let tab = self.tabs.remove(index);
-        if self
-            .dialog
-            .as_ref()
-            .is_some_and(|d| d.session_id == tab.session_id)
-        {
-            self.dialog = None;
-        }
+        self.drop_dialogs_for(&tab.session_id);
         if let (Some(surf), Some(rs)) = (tab.surface, rs) {
             rs.renderer.write().free_texture(&surf.id);
         }
@@ -691,8 +740,13 @@ impl HemeApp {
                         .enumerate()
                         .find(|(_, t)| t.id == tab_id)
                     {
-                        tab.target_id = target_id;
-                        tab.session_id = session_id.clone();
+                        let stale = std::mem::replace(&mut tab.target_id, target_id);
+                        let stale_session =
+                            std::mem::replace(&mut tab.session_id, session_id.clone());
+                        if !stale.is_empty() && stale != tab.target_id {
+                            // The tab was reopened while an earlier open was still under way.
+                            self.client.close_tab(stale_session, stale);
+                        }
                         tab.crashed = false;
                         // If the user switched away before attach finished, release shm immediately.
                         if idx != self.active {
@@ -700,6 +754,9 @@ impl HemeApp {
                             tab.shm = None;
                             tab.shm_pending = false;
                         }
+                    } else {
+                        // The tab was closed before its page existed.
+                        self.client.close_tab(session_id, target_id);
                     }
                 }
                 EngineEvent::FramebufferAttached {
@@ -786,15 +843,13 @@ impl HemeApp {
                     session_id,
                     retry_url,
                 } => {
-                    if self
-                        .dialog
-                        .as_ref()
-                        .is_some_and(|d| d.session_id == session_id)
-                    {
-                        self.dialog = None;
-                    }
+                    self.drop_dialogs_for(&session_id);
                     if let Some(idx) = self.tabs.iter().position(|t| t.session_id == session_id) {
-                        if let Some(url) = retry_url {
+                        // One reopen per URL: an error that repeats must not loop.
+                        let retry = retry_url
+                            .filter(|u| self.tabs[idx].retried_url.as_deref() != Some(u.as_str()));
+                        if let Some(url) = retry {
+                            self.tabs[idx].retried_url = Some(url.clone());
                             self.respawn_tab(idx, url, ctx);
                         } else {
                             let tab = &mut self.tabs[idx];
@@ -839,7 +894,14 @@ impl HemeApp {
                         let _ = cb.set_text(text);
                     }
                 }
-                EngineEvent::ConsoleLog { session_id, entry } => {
+                EngineEvent::ConsoleLog {
+                    session_id,
+                    mut entry,
+                } => {
+                    if let std::borrow::Cow::Owned(short) = clip_text(&entry.text, MAX_SHOWN_CHARS)
+                    {
+                        entry.text = short;
+                    }
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.session_id == session_id) {
                         if entry.level == ConsoleLevel::Error {
                             tab.console_errors = tab.console_errors.saturating_add(1);
@@ -854,16 +916,57 @@ impl HemeApp {
                         tab.console.push_back(entry);
                     }
                 }
-                EngineEvent::JsDialog(d) => {
-                    self.dialog_input = d.default_prompt.clone();
-                    self.dialog = Some(d);
+                EngineEvent::JsDialog(mut d) => {
+                    d.message = clip_text(&d.message, MAX_SHOWN_CHARS).into_owned();
+                    if self.dialog.is_some() {
+                        self.dialog_queue.push_back(d);
+                    } else {
+                        self.show_dialog(d);
+                    }
                 }
                 EngineEvent::PopupCreated {
                     target_id,
                     url,
                     title,
                 } => {
-                    self.attach_popup_tab(target_id, url, title, dpr);
+                    let user_opened = self
+                        .last_user_gesture
+                        .is_some_and(|t| t.elapsed() < POPUP_GRACE);
+                    if user_opened && self.tabs.len() < MAX_TABS {
+                        // One pop-up per click or key press.
+                        self.last_user_gesture = None;
+                        self.attach_popup_tab(target_id, url, title, dpr);
+                    } else {
+                        self.client.close_tab(String::new(), target_id);
+                        self.banner_error =
+                            Some(format!("Blocked a pop-up: {}", clip_text(&url, 120)));
+                    }
+                }
+                EngineEvent::TabFailed { tab_id, error } => {
+                    if let Some((idx, tab)) = self
+                        .tabs
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, t)| t.id == tab_id)
+                    {
+                        tab.crashed = true;
+                        tab.loading = false;
+                        tab.shm = None;
+                        tab.shm_pending = false;
+                        if idx == self.active {
+                            self.banner_error = Some(format!(
+                                "Could not open the tab: {error} — press Reload to try again."
+                            ));
+                        }
+                    }
+                }
+                EngineEvent::FramebufferFailed { session_id, error } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.session_id == session_id) {
+                        tab.shm_pending = false;
+                        self.banner_error = Some(format!(
+                            "Could not attach the page surface: {error} — press Reload to try again."
+                        ));
+                    }
                 }
                 EngineEvent::TargetClosed { target_id } => {
                     if let Some(idx) = self.tabs.iter().position(|t| t.target_id == target_id) {
@@ -871,13 +974,7 @@ impl HemeApp {
                         if let (Some(surf), Some(rs)) = (removed.surface, rs) {
                             rs.renderer.write().free_texture(&surf.id);
                         }
-                        if self
-                            .dialog
-                            .as_ref()
-                            .is_some_and(|d| d.session_id == removed.session_id)
-                        {
-                            self.dialog = None;
-                        }
+                        self.drop_dialogs_for(&removed.session_id);
                         if self.tabs.is_empty() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         } else if idx < self.active {
@@ -1071,6 +1168,7 @@ impl HemeApp {
         if new_tab {
             self.open_new_tab("about:blank".into(), w, h, dpr);
             self.focus_url = true;
+            self.viewport_focused = false;
         }
         if close_active {
             self.close_tab(self.active, ctx, rs);
@@ -1155,9 +1253,10 @@ impl HemeApp {
                     }
                 }
                 Event::PointerMoved(pos) => {
-                    if viewport_rect.contains(pos) {
-                        let x = pos.x - viewport_rect.min.x;
-                        let y = pos.y - viewport_rect.min.y;
+                    // A drag that leaves the page keeps reporting, held at the edge.
+                    if viewport_rect.contains(pos) || self.held_buttons != 0 {
+                        let x = (pos.x - viewport_rect.min.x).clamp(0.0, viewport_rect.width());
+                        let y = (pos.y - viewport_rect.min.y).clamp(0.0, viewport_rect.height());
                         pending_move = Some((x, y));
                         left_viewport = false;
                     } else if self.last_mouse_css.is_some() && buttons_mask == 0 {
@@ -1177,10 +1276,25 @@ impl HemeApp {
                         &mut pending_move,
                         &mut left_viewport,
                     );
-                    if !viewport_rect.contains(pos) {
-                        if pressed {
+                    let btn_bit: u16 = match button {
+                        PointerButton::Primary => 1,
+                        PointerButton::Secondary => 2,
+                        PointerButton::Middle => 4,
+                        PointerButton::Extra1 => 8,
+                        PointerButton::Extra2 => 16,
+                    };
+                    let inside = viewport_rect.contains(pos);
+                    if pressed {
+                        if !inside {
                             self.viewport_focused = false;
+                            continue;
                         }
+                        // A click on a dialog must not reach the page under it.
+                        if self.dialog.is_some() {
+                            continue;
+                        }
+                    } else if self.held_buttons & btn_bit == 0 {
+                        // The page never saw this button go down.
                         continue;
                     }
                     if button == PointerButton::Secondary {
@@ -1195,10 +1309,16 @@ impl HemeApp {
                         }
                         continue;
                     }
-                    let x = pos.x - viewport_rect.min.x;
-                    let y = pos.y - viewport_rect.min.y;
+                    let x = (pos.x - viewport_rect.min.x).clamp(0.0, viewport_rect.width());
+                    let y = (pos.y - viewport_rect.min.y).clamp(0.0, viewport_rect.height());
                     self.last_mouse_css = Some((x, y));
                     if pressed {
+                        self.held_buttons |= btn_bit;
+                    } else {
+                        self.held_buttons &= !btn_bit;
+                    }
+                    if pressed {
+                        self.last_user_gesture = Some(Instant::now());
                         self.viewport_focused = true;
                         let now = Instant::now();
                         if now.duration_since(self.last_click_at).as_millis() < 450
@@ -1217,12 +1337,6 @@ impl HemeApp {
                         PointerButton::Middle => "middle",
                         PointerButton::Extra1 => "back",
                         PointerButton::Extra2 => "forward",
-                    };
-                    let btn_bit: u16 = match button {
-                        PointerButton::Primary => 1,
-                        PointerButton::Secondary => 2,
-                        PointerButton::Middle => 4,
-                        _ => 0,
                     };
                     let step_buttons = if pressed {
                         buttons_mask | btn_bit
@@ -1284,30 +1398,32 @@ impl HemeApp {
                     if !self.viewport_focused || self.dialog.is_some() {
                         continue;
                     }
-                    // Let Event::Text handle printable text without Ctrl/Cmd; forward special/chord keys.
-                    if let Some((k_name, code, vk, is_special)) = map_key(key) {
-                        if is_special || modifiers.ctrl || modifiers.command || modifiers.alt {
-                            let kind = if pressed { "rawKeyDown" } else { "keyUp" };
-                            let text = if pressed && key == Key::Enter {
-                                "\r"
-                            } else {
-                                ""
-                            };
-                            self.client.dispatch_key(
-                                session_id,
-                                if pressed && !text.is_empty() {
-                                    "keyDown"
-                                } else {
-                                    kind
-                                },
-                                k_name,
-                                code,
-                                vk,
-                                text,
-                                to_cdp_modifiers(modifiers),
-                                repeat,
-                            );
+                    // Every key reaches the page as keydown/keyup; the text of a printable
+                    // key follows separately as Event::Text.
+                    if let Some((k_name, code, vk)) = map_key(key, modifiers.shift) {
+                        if pressed {
+                            self.last_user_gesture = Some(Instant::now());
                         }
+                        let kind = if pressed { "rawKeyDown" } else { "keyUp" };
+                        let text = if pressed && key == Key::Enter {
+                            "\r"
+                        } else {
+                            ""
+                        };
+                        self.client.dispatch_key(
+                            session_id,
+                            if pressed && !text.is_empty() {
+                                "keyDown"
+                            } else {
+                                kind
+                            },
+                            &k_name,
+                            code,
+                            vk,
+                            text,
+                            to_cdp_modifiers(modifiers),
+                            repeat,
+                        );
                     }
                 }
                 _ => {}
@@ -1344,7 +1460,7 @@ impl eframe::App for HemeApp {
 
         // Update OS window title to match active tab.
         // A viewport command forces a repaint, so send the title only when it changes.
-        let win_title = format!("{} — Heme", self.tabs[self.active].label());
+        let win_title = format!("{} — Heme", clip_text(&self.tabs[self.active].label(), 120));
         if win_title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(win_title.clone()));
             self.window_title = win_title;
@@ -1379,26 +1495,48 @@ impl eframe::App for HemeApp {
                 let tab_count = self.tabs.len().max(1) as f32;
                 let tab_w = ((tab_area_w - (tab_count - 1.0) * 2.0) / tab_count).clamp(84.0, 210.0);
 
+                let active_id = self.tabs[self.active].id;
+                let reveal_active = active_id != self.strip_active_id;
+                self.strip_active_id = active_id;
+
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (idx, tab) in self.tabs.iter().enumerate() {
-                        let is_active = idx == self.active;
-                        let show_sep = idx > 0 && !is_active && (idx - 1) != self.active;
-                        let action = draw_tab_item(
-                            ui,
-                            &pal,
-                            tab,
-                            tab_w,
-                            is_active,
-                            show_sep,
-                            ctx.input(|i| i.time),
-                        );
-                        match action {
-                            TabAction::Select => switch_to = Some(idx),
-                            TabAction::Close => close_idx = Some(idx),
-                            TabAction::None => {}
-                        }
-                    }
+                    // More tabs than fit scroll sideways; the strip's other buttons stay put.
+                    egui::ScrollArea::horizontal()
+                        .id_salt("heme_tabs")
+                        .max_width(tab_area_w)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (idx, tab) in self.tabs.iter().enumerate() {
+                                    let is_active = idx == self.active;
+                                    let show_sep =
+                                        idx > 0 && !is_active && (idx - 1) != self.active;
+                                    let at = ui.cursor().min;
+                                    let action = draw_tab_item(
+                                        ui,
+                                        &pal,
+                                        tab,
+                                        tab_w,
+                                        is_active,
+                                        show_sep,
+                                        ctx.input(|i| i.time),
+                                    );
+                                    if is_active && reveal_active {
+                                        ui.scroll_to_rect(
+                                            Rect::from_min_size(at, Vec2::new(tab_w, 30.0)),
+                                            None,
+                                        );
+                                    }
+                                    match action {
+                                        TabAction::Select => switch_to = Some(idx),
+                                        TabAction::Close => close_idx = Some(idx),
+                                        TabAction::None => {}
+                                    }
+                                }
+                            });
+                        });
 
                     ui.add_space(4.0);
                     if new_tab_button(ui, &pal) {
@@ -1430,6 +1568,7 @@ impl eframe::App for HemeApp {
                     let h = (self.last_viewport_rect.height().round() as u32).max(240);
                     self.open_new_tab("about:blank".into(), w, h, dpr);
                     self.focus_url = true;
+                    self.viewport_focused = false;
                 }
             });
 
@@ -1538,7 +1677,10 @@ impl eframe::App for HemeApp {
                                     }
                                     self.focus_url = false;
                                 }
-                                if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                                // The text field gives up focus on Escape before this runs.
+                                if (resp.has_focus() || resp.lost_focus())
+                                    && ui.input(|i| i.key_pressed(Key::Escape))
+                                {
                                     self.url_input = active_url.clone();
                                     resp.surrender_focus();
                                     self.url_editing = false;
@@ -1759,6 +1901,34 @@ impl eframe::App for HemeApp {
 
                 // Reserve the viewport area and apply CSS/macOS cursor even while drag-selecting.
                 let _resp = ui.allocate_rect(viewport_rect, Sense::hover());
+                // The page holds egui's keyboard focus while it has the keyboard, so that Tab,
+                // arrows and Escape go to the page and not to the toolbar's buttons.
+                let page_focus = ui.interact(
+                    viewport_rect,
+                    egui::Id::new("heme_viewport"),
+                    Sense::click(),
+                );
+                let chrome_has_keys = self.focus_url
+                    || self.url_editing
+                    || self.focus_console
+                    || self.console_editing
+                    || self.dialog.is_some();
+                if self.viewport_focused && !chrome_has_keys {
+                    page_focus.request_focus();
+                    ctx.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            page_focus.id,
+                            egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            },
+                        )
+                    });
+                } else if page_focus.has_focus() {
+                    page_focus.surrender_focus();
+                }
                 let pointer_in_vp = ctx
                     .input(|i| i.pointer.latest_pos())
                     .is_some_and(|p| viewport_rect.contains(p));
@@ -1911,6 +2081,7 @@ impl eframe::App for HemeApp {
             });
             if close_menu || clicked_outside {
                 self.context_menu = None;
+                self.viewport_focused = !self.url_editing && !self.console_editing;
             }
             if let Some(url) = open_link_url {
                 let dpr = self.effective_dpr(ctx.pixels_per_point());
@@ -1939,6 +2110,7 @@ impl eframe::App for HemeApp {
                 self.show_console = !self.show_console;
                 if self.show_console {
                     self.focus_console = true;
+                    self.viewport_focused = false;
                 }
             }
         }
@@ -1946,34 +2118,107 @@ impl eframe::App for HemeApp {
         // JS alert/confirm/prompt modal.
         if let Some(dialog) = self.dialog.clone() {
             let mut decision: Option<(bool, Option<String>)> = None;
-            egui::Window::new(format!("Page {}", dialog.dialog_type))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(&dialog.message);
-                    if dialog.dialog_type == "prompt" {
-                        ui.text_edit_singleline(&mut self.dialog_input);
+            let from = self
+                .tabs
+                .iter()
+                .find(|t| t.session_id == dialog.session_id)
+                .map(|t| t.label())
+                .unwrap_or_default();
+            egui::Window::new(format!(
+                "Page {} — {}",
+                dialog.dialog_type,
+                clip_text(&from, 40)
+            ))
+            .id(egui::Id::new("heme_js_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| ui.label(&dialog.message));
+                if dialog.dialog_type == "prompt" {
+                    ui.text_edit_singleline(&mut self.dialog_input);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        decision = Some((
+                            true,
+                            (dialog.dialog_type == "prompt").then(|| self.dialog_input.clone()),
+                        ));
                     }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            decision = Some((
-                                true,
-                                (dialog.dialog_type == "prompt").then(|| self.dialog_input.clone()),
-                            ));
-                        }
-                        if dialog.dialog_type != "alert" && ui.button("Cancel").clicked() {
-                            decision = Some((false, None));
-                        }
-                    });
+                    if dialog.dialog_type != "alert" && ui.button("Cancel").clicked() {
+                        decision = Some((false, None));
+                    }
                 });
+            });
+            if decision.is_none() {
+                // A held key must not answer the next dialog too.
+                let fresh = |want: Key| {
+                    ctx.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(e, Event::Key { key, pressed: true, repeat: false, .. } if *key == want)
+                        })
+                    })
+                };
+                let is_prompt = dialog.dialog_type == "prompt";
+                if fresh(Key::Enter) {
+                    decision = Some((true, is_prompt.then(|| self.dialog_input.clone())));
+                } else if fresh(Key::Escape) {
+                    decision = Some((dialog.dialog_type == "alert", None));
+                }
+            }
             if let Some((accept, prompt)) = decision {
                 self.client
                     .handle_js_dialog(&dialog.session_id, accept, prompt.as_deref());
                 self.dialog = None;
+                self.next_dialog();
             }
         }
+    }
+}
+
+/// The browser profile: per user, and readable by that user only.
+fn profile_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        home.map(|h| h.join("Library/Application Support"))
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.map(|h| h.join(".local/share")))
+    };
+    let Some(base) = base else {
+        // No home directory: the engine runs without a stored profile.
+        return std::env::temp_dir().join(format!("heme-profile-{}", std::process::id()));
+    };
+    let dir = base.join("Heme").join("profile");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
+/// Longest text of one console entry or dialog that Heme lays out.
+const MAX_SHOWN_CHARS: usize = 4096;
+
+/// How long after a click or key press a page may open a pop-up.
+const POPUP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+const MAX_TABS: usize = 100;
+
+fn clip_text(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &text[..cut]).into(),
+        None => text.into(),
     }
 }
 
@@ -1998,8 +2243,8 @@ fn draw_overlay_scrollbars(painter: &egui::Painter, rect: Rect, tab: &Tab) {
     let color = Color32::from_rgba_unmultiplied(90, 90, 90, 130);
 
     if tab.content_h > vh + 1.0 {
-        let track_h = rect.height() - 8.0;
-        let thumb_h = (track_h * (vh / tab.content_h)).clamp(24.0, track_h);
+        let track_h = (rect.height() - 8.0).max(0.0);
+        let thumb_h = (track_h * (vh / tab.content_h)).max(24.0).min(track_h);
         let max_scroll = (tab.content_h - vh).max(1.0);
         let frac = (tab.scroll_y / max_scroll).clamp(0.0, 1.0);
         let y = rect.min.y + 4.0 + frac * (track_h - thumb_h);
@@ -2008,8 +2253,8 @@ fn draw_overlay_scrollbars(painter: &egui::Painter, rect: Rect, tab: &Tab) {
     }
 
     if tab.content_w > vw + 1.0 {
-        let track_w = rect.width() - 16.0;
-        let thumb_w = (track_w * (vw / tab.content_w)).clamp(24.0, track_w);
+        let track_w = (rect.width() - 16.0).max(0.0);
+        let thumb_w = (track_w * (vw / tab.content_w)).max(24.0).min(track_w);
         let max_scroll = (tab.content_w - vw).max(1.0);
         let frac = (tab.scroll_x / max_scroll).clamp(0.0, 1.0);
         let x = rect.min.x + 4.0 + frac * (track_w - thumb_w);
@@ -2062,7 +2307,16 @@ fn normalize_url(raw: &str) -> String {
         };
         return format!("{scheme}{s}");
     }
-    let q = s.replace(' ', "+");
+    let mut q = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        match b {
+            b' ' => q.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                q.push(b as char)
+            }
+            _ => q.push_str(&format!("%{b:02X}")),
+        }
+    }
     format!("https://duckduckgo.com/?q={q}")
 }
 
@@ -2108,29 +2362,111 @@ fn map_cursor(name: &str) -> CursorIcon {
     }
 }
 
-fn map_key(key: Key) -> Option<(&'static str, &'static str, u32, bool)> {
-    Some(match key {
-        Key::Enter => ("Enter", "Enter", 13, true),
-        Key::Backspace => ("Backspace", "Backspace", 8, true),
-        Key::Delete => ("Delete", "Delete", 46, true),
-        Key::Tab => ("Tab", "Tab", 9, true),
-        Key::Escape => ("Escape", "Escape", 27, true),
-        Key::ArrowLeft => ("ArrowLeft", "ArrowLeft", 37, true),
-        Key::ArrowUp => ("ArrowUp", "ArrowUp", 38, true),
-        Key::ArrowRight => ("ArrowRight", "ArrowRight", 39, true),
-        Key::ArrowDown => ("ArrowDown", "ArrowDown", 40, true),
-        Key::Home => ("Home", "Home", 36, true),
-        Key::End => ("End", "End", 35, true),
-        Key::PageUp => ("PageUp", "PageUp", 33, true),
-        Key::PageDown => ("PageDown", "PageDown", 34, true),
-        Key::Space => (" ", "Space", 32, false),
-        Key::A => ("a", "KeyA", 65, false),
-        Key::C => ("c", "KeyC", 67, false),
-        Key::V => ("v", "KeyV", 86, false),
-        Key::X => ("x", "KeyX", 88, false),
-        Key::Z => ("z", "KeyZ", 90, false),
+/// The DOM `key`, `code` and Windows virtual key code of a key.
+fn map_key(key: Key, shift: bool) -> Option<(String, &'static str, u32)> {
+    const LETTERS: [(Key, &str); 26] = [
+        (Key::A, "KeyA"),
+        (Key::B, "KeyB"),
+        (Key::C, "KeyC"),
+        (Key::D, "KeyD"),
+        (Key::E, "KeyE"),
+        (Key::F, "KeyF"),
+        (Key::G, "KeyG"),
+        (Key::H, "KeyH"),
+        (Key::I, "KeyI"),
+        (Key::J, "KeyJ"),
+        (Key::K, "KeyK"),
+        (Key::L, "KeyL"),
+        (Key::M, "KeyM"),
+        (Key::N, "KeyN"),
+        (Key::O, "KeyO"),
+        (Key::P, "KeyP"),
+        (Key::Q, "KeyQ"),
+        (Key::R, "KeyR"),
+        (Key::S, "KeyS"),
+        (Key::T, "KeyT"),
+        (Key::U, "KeyU"),
+        (Key::V, "KeyV"),
+        (Key::W, "KeyW"),
+        (Key::X, "KeyX"),
+        (Key::Y, "KeyY"),
+        (Key::Z, "KeyZ"),
+    ];
+    const DIGITS: [(Key, &str); 10] = [
+        (Key::Num0, "Digit0"),
+        (Key::Num1, "Digit1"),
+        (Key::Num2, "Digit2"),
+        (Key::Num3, "Digit3"),
+        (Key::Num4, "Digit4"),
+        (Key::Num5, "Digit5"),
+        (Key::Num6, "Digit6"),
+        (Key::Num7, "Digit7"),
+        (Key::Num8, "Digit8"),
+        (Key::Num9, "Digit9"),
+    ];
+    const FUNCTION: [(Key, &str); 12] = [
+        (Key::F1, "F1"),
+        (Key::F2, "F2"),
+        (Key::F3, "F3"),
+        (Key::F4, "F4"),
+        (Key::F5, "F5"),
+        (Key::F6, "F6"),
+        (Key::F7, "F7"),
+        (Key::F8, "F8"),
+        (Key::F9, "F9"),
+        (Key::F10, "F10"),
+        (Key::F11, "F11"),
+        (Key::F12, "F12"),
+    ];
+    if let Some(i) = LETTERS.iter().position(|(k, _)| *k == key) {
+        let base = if shift { b'A' } else { b'a' };
+        let name = ((base + i as u8) as char).to_string();
+        return Some((name, LETTERS[i].1, 65 + i as u32));
+    }
+    if let Some(i) = DIGITS.iter().position(|(k, _)| *k == key) {
+        return Some((i.to_string(), DIGITS[i].1, 48 + i as u32));
+    }
+    if let Some(i) = FUNCTION.iter().position(|(k, _)| *k == key) {
+        return Some((FUNCTION[i].1.to_string(), FUNCTION[i].1, 112 + i as u32));
+    }
+    // `code` names the key's place on a US keyboard.
+    let (name, code, vk) = match key {
+        Key::Enter => ("Enter", "Enter", 13),
+        Key::Backspace => ("Backspace", "Backspace", 8),
+        Key::Delete => ("Delete", "Delete", 46),
+        Key::Insert => ("Insert", "Insert", 45),
+        Key::Tab => ("Tab", "Tab", 9),
+        Key::Escape => ("Escape", "Escape", 27),
+        Key::ArrowLeft => ("ArrowLeft", "ArrowLeft", 37),
+        Key::ArrowUp => ("ArrowUp", "ArrowUp", 38),
+        Key::ArrowRight => ("ArrowRight", "ArrowRight", 39),
+        Key::ArrowDown => ("ArrowDown", "ArrowDown", 40),
+        Key::Home => ("Home", "Home", 36),
+        Key::End => ("End", "End", 35),
+        Key::PageUp => ("PageUp", "PageUp", 33),
+        Key::PageDown => ("PageDown", "PageDown", 34),
+        Key::Space => (" ", "Space", 32),
+        Key::Minus => ("-", "Minus", 189),
+        Key::Equals => ("=", "Equal", 187),
+        Key::Plus => ("+", "Equal", 187),
+        Key::Comma => (",", "Comma", 188),
+        Key::Period => (".", "Period", 190),
+        Key::Slash => ("/", "Slash", 191),
+        Key::Questionmark => ("?", "Slash", 191),
+        Key::Backtick => ("`", "Backquote", 192),
+        Key::OpenBracket => ("[", "BracketLeft", 219),
+        Key::OpenCurlyBracket => ("{", "BracketLeft", 219),
+        Key::Backslash => ("\\", "Backslash", 220),
+        Key::Pipe => ("|", "Backslash", 220),
+        Key::CloseBracket => ("]", "BracketRight", 221),
+        Key::CloseCurlyBracket => ("}", "BracketRight", 221),
+        Key::Quote => ("'", "Quote", 222),
+        Key::Semicolon => (";", "Semicolon", 186),
+        Key::Colon => (":", "Semicolon", 186),
+        Key::Exclamationmark => ("!", "Digit1", 49),
         _ => return None,
-    })
+    };
+    Some((name.to_string(), code, vk))
 }
 
 #[derive(Copy, Clone)]
@@ -2684,4 +3020,33 @@ fn measure_tree_rss_mb(self_pid: u32, blood_pid: u32) -> f32 {
         .map(|&(_, _, rss)| rss)
         .sum();
     kb as f32 / 1024.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_keeps_characters_that_mean_something_in_a_url() {
+        assert_eq!(
+            normalize_url("c# & c++ 100%?"),
+            "https://duckduckgo.com/?q=c%23+%26+c%2B%2B+100%25%3F"
+        );
+        assert_eq!(normalize_url("example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn clipped_text_ends_on_a_character_boundary() {
+        assert_eq!(clip_text("héllo", 2), "hé…");
+        assert_eq!(clip_text("héllo", 5), "héllo");
+    }
+
+    #[test]
+    fn keys_carry_their_dom_names() {
+        assert_eq!(map_key(Key::A, false), Some(("a".into(), "KeyA", 65)));
+        assert_eq!(map_key(Key::Z, true), Some(("Z".into(), "KeyZ", 90)));
+        assert_eq!(map_key(Key::Num7, false), Some(("7".into(), "Digit7", 55)));
+        assert_eq!(map_key(Key::F5, false), Some(("F5".into(), "F5", 116)));
+        assert_eq!(map_key(Key::Slash, false), Some(("/".into(), "Slash", 191)));
+    }
 }
