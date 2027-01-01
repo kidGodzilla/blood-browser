@@ -79,7 +79,11 @@ pub struct Scripts {
     pub ignore_destructive_writes: bool = false
     pub current: base.NodeId = base.NO_NODE
     pub modules: Map<str, u32> = Map.new()
-    pub imports: Map<str, str> = Map.new()
+    /// Flat (scope, name, address) triples to keep View within Blood's closure type limit.
+    pub imports: Vec<str> = []
+    /// Which module asked for what, for the first 1024 of them. A later import map leaves that alone.
+    /// Alternating referrers and names keep the Page type graph within the compiler limit.
+    pub asked: Vec<str> = []
 }
 
 priv fn classic_type(t: str) -> bool {
@@ -107,6 +111,7 @@ priv fn queue_script(mut h: Host, node: base.NodeId, parser: bool) {
     let module = kind == "module"
     if kind == "importmap" {
         h.doc.nodes[node.ix].flags |= dom.F_SCRIPT_STARTED
+        if script_source(h.doc, node).is_some() { h.schedule(.ScriptFailure, node.ix, 0, false); return }
         let text = h.doc.text_content(node)
         import_map(mut h, text)
         return

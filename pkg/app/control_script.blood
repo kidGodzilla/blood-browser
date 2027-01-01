@@ -435,9 +435,9 @@ priv fn script_start(mut c: Cdp, mut p: web.Page, s: u32, id: i64, deadline: u64
     let mode = ScriptMode { frame: f, world, bidi, nodes: node_options(v), own: j_str(v, "resultOwnership") == "root", depth }
     let worker = c.frames[f].worker
     if worker != 0 && p.host.worker_document(worker) != .Some(c.frames[f].doc) { fail no_frame() }
-    if j_bool(v,"userActivation",false) { p.user_gesture() }
     // The document of a frame that is just being replaced has gone; the next is there in a moment.
     let h = open_context(c,mut p,world) ?? fail wd_error(if bidi { BETWEEN } else { "no such window" }, "Browsing context is closed")
+    if j_bool(v,"userActivation",false) { p.runtimes[h.ix].host.user_gesture() }
     p.runtimes[h.ix].set_deadline(deadline)
     p.runtimes[h.ix].host.tools.asked = true
     let result = try script_run(mut c, mut p.runtimes[h.ix], s, id, deadline, mode, op, v)

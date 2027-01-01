@@ -58,7 +58,7 @@ priv fn rendered_text(mut rt: js.Runtime, n: base.NodeId) -> str {
 priv fn locate(mut rt: js.Runtime, root: base.NodeId, using: str, value: str, single: bool) -> Vec<base.NodeId> fails { DriverError } {
     if using == "css selector" || using == "css" {
         let list = css.parse_selector(value) ?? fail bad_selector()
-        return css.query(rt.host.doc, root, list, single)
+        return rt.host.query(root, list, single)
     }
     let out: Vec<base.NodeId> = []
     if using == "xpath" {

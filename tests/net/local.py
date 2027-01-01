@@ -223,6 +223,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(ETag='"one"', Cache_Control='no-cache')
         if path == 'ws':
             return self.websocket()
+        if path == 'ws-bad':
+            # The upgrade, a good frame and one with a reserved bit set, all in one packet.
+            key = self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            accept = base64.b64encode(hashlib.sha1(key.encode()).digest())
+            return self.raw(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                            b'Sec-WebSocket-Accept: ' + accept + b'\r\nSec-WebSocket-Protocol: test\r\n\r\n'
+                            b'\x81\x05Hello\xc1\x02no')
         self.answer()
 
     def websocket(self):
@@ -466,6 +473,7 @@ def main():
         wss = tls.replace('https:', 'wss:') + 'ws'
         check('ws', ws, 'ws test Hello 1000', action='ws')
         check('wss', wss, 'ws test Hello 1000', action='ws')
+        check('ws message before a bad frame', ws + '-bad', 'ws test Hello 1006', action='ws')
         for auth in (False, True):
             for scheme in ['http', 'https', 'socks5', 'socks5h']:
                 socks = scheme.startswith('socks')

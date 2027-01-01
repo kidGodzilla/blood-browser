@@ -60,6 +60,16 @@ pub struct Chain {
     pub end_ns: u64 = 0
 }
 
+/// One Content Security Policy `form-action` source list. Every enforced policy
+/// must allow a submission, on its first URL and on every redirect.
+@derive(std.Json)
+pub struct FormActionPolicy {
+    pub sources: Vec<str> = []
+    pub report: bool = false
+    pub doc: u32 = 0
+    pub page: u64 = 0
+}
+
 pub struct Request {
     pub chain: Chain = Chain {}
     pub inspect: bool = false
@@ -115,6 +125,9 @@ pub struct Request {
     /// Send `Event.Data` as bytes arrive rather than one block with `Event.Done`. Brotli and
     /// Zstandard bodies are decoded when complete, so `Fetch` and `Xhr` streams ask for gzip only.
     pub stream: bool = false
+    /// Form submissions carry the document's `form-action` policies so redirects enforce them too.
+    pub form_action: str = ""
+    pub form_origin: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -247,6 +260,8 @@ pub struct UploadFile {
 }
 
 pub enum Event {
+    /// A redirect that violated the submitting document's form-action policy.
+    FormViolation { id: ReqId, doc: u32, page: u64, policy: str, origin: str, report: bool }
     Uploads { id: ReqId, files: Vec<UploadFile> }
     UploadReady(ReqId)
     /// Consumed by the active traffic tap; never by script bindings.

@@ -377,10 +377,12 @@ priv fn test_ok(d: dom.Document, n: base.NodeId, t: TestSel, scope: base.NodeId,
         // The DOM has both states at once, selectors only the one that shows.
         kw.CHECKED => checked(d, n, false) && !mixed(d, n)
         kw.INDETERMINATE => name == "progress" && !has(d, n, "value") || mixed(d, n)
-        kw.IN_RANGE | kw.OUT_OF_RANGE => input && !has(d,n,"readonly") && !disabled(d, n) && range_state(d, n) == (if k == kw.IN_RANGE { 1 } else { 2 })
+        kw.IN_RANGE => form_state(d, n, dom.FORM_IN_RANGE)
+        kw.OUT_OF_RANGE => form_state(d, n, dom.FORM_OUT_OF_RANGE)
         kw.READ_ONLY | kw.READ_WRITE => ((input && !has(d, n, "readonly") && !has(d, n, "disabled")) || has(d, n, "contenteditable")) == (k == kw.READ_WRITE)
-        kw.PLACEHOLDER_SHOWN => input && has(d, n, "placeholder") && !(attribute(d, n, "value") is .Some(v) && v != "")
-        kw.VALID | kw.INVALID => input && !disabled(d, n) && validates(d,n) && invalid_control(d, n) == (k == kw.INVALID)
+        kw.PLACEHOLDER_SHOWN => form_state(d, n, dom.FORM_PLACEHOLDER)
+        kw.VALID => form_state(d, n, dom.FORM_VALID)
+        kw.INVALID => form_state(d, n, dom.FORM_INVALID)
         _ => false
     }
 }
@@ -622,19 +624,9 @@ pub fn disabled(d: dom.Document, n: base.NodeId) -> bool {
     }
     false
 }
-priv fn attr_number(d: dom.Document, n: base.NodeId, name: str) -> Option<f64> {
-    let v = attribute(d, n, name)?
-    (try std.num.parse_f64(v)).ok()
-}
-/// 0 no range constraint, 1 in range, 2 out of range.
-priv fn range_state(d: dom.Document, n: base.NodeId) -> u8 {
-    if !(attribute(d, n, "type") is .Some(t) && (t == "number" || t == "range")) { return 0 }
-    let lo = attr_number(d, n, "min")
-    let hi = attr_number(d, n, "max")
-    if lo.is_none() && hi.is_none() && !(attribute(d, n, "type") is .Some(t) && t == "range") { return 0 }
-    let .Some(v) = attr_number(d, n, "value") else { return 1 }
-    if (lo is .Some(x) && v < x) || (hi is .Some(y) && v > y) { return 2 }
-    1
+/// What a control holds is not in the document: whoever runs the page says what follows from it.
+priv fn form_state(d: dom.Document, n: base.NodeId, bit: u8) -> bool {
+    d.form_state(n) & bit != 0
 }
 priv fn checked(d: dom.Document, n: base.NodeId, original: bool) -> bool {
     let el = d.at(n)
@@ -644,42 +636,11 @@ priv fn checked(d: dom.Document, n: base.NodeId, original: bool) -> bool {
         let .Some(t) = attribute(d, n, "type") else { return false }
         if !std.text.eq_ignore_ascii_case(t, "checkbox") && !std.text.eq_ignore_ascii_case(t, "radio") { return false }
     }
-    if !original && el.flags & dom.F_CHECKED_DIRTY != 0 { return el.flags & dom.F_CHECKED != 0 }
+    if !original && (el.name == base.atom.OPTION || el.flags & dom.F_CHECKED_DIRTY != 0) { return el.flags & dom.F_CHECKED != 0 }
     if d.atoms.text(el.name) == "option" { return has(d, n, "selected") }
     input && has(d, n, "checked")
 }
 /// A checkbox that shows neither on nor off.
 priv fn mixed(d: dom.Document, n: base.NodeId) -> bool {
     d.mixed.contains(n.ix) && d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(t) && std.text.eq_ignore_ascii_case(t,"checkbox")
-}
-priv fn validates(d: dom.Document, n: base.NodeId) -> bool {
-    if has(d,n,"readonly") && !(d.is_element(n,base.atom.SELECT)) { return false }
-    if d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(t) {
-        if t is "hidden" | "button" | "reset" { return false }
-    }
-    true
-}
-
-priv fn invalid_control(d: dom.Document, n: base.NodeId) -> bool {
-    if range_state(d, n) == 2 { return true }
-    if d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(kind) &&
-        attribute(d,n,"value") is .Some(raw) && !raw.is_empty() {
-        let v = raw.trim_view()
-        if std.text.eq_ignore_ascii_case(kind,"email") {
-            if v.is_empty() { return has(d,n,"required") }
-            if !has(d,n,"multiple") { return !dom.valid_mail(v) }
-            let start: u64 = 0
-            for i in 0..=v.len() {
-                if i == v.len() || v.byte(i) == ',' {
-                    if !dom.valid_mail(v[start..i].trim_view()) { return true }
-                    start = i+1
-                }
-            }
-        }
-        if std.text.eq_ignore_ascii_case(kind,"url") && !v.is_empty() { return (try std.url.parse(v)).is_err() }
-    }
-    if !has(d, n, "required") { return false }
-    if attribute(d, n, "type") is .Some(t) && (t == "checkbox" || t == "radio") { return !checked(d, n, false) }
-    if d.atoms.text(d.at(n).name) == "textarea" && d.at(n).first.is_some() { return false }
-    !(attribute(d, n, "value") is .Some(v) && v != "")
 }

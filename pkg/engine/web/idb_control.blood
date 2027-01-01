@@ -9,10 +9,30 @@ pub struct DatabaseImage {
     pub name: str
     pub body: str
     pub dirty: bool = false
-    // Page-local only. A controller delivery or a failed publication breaks
-    // the chain: neither establishes continuity with a live local handle.
+    // A dirty image names the last published snapshot it builds on.
+    pub parent: str = ""
+    // Chain and revision numbers are local to a page.
     pub chain: u64 = 0
     pub revision: u64 = 0
+}
+
+priv fn image_digest(body: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(body), .Standard)
+}
+
+/// Follow a remote commit only if it extends our clean copy. A restore,
+/// missed update or competing writer must not rebase an unrelated handle.
+pub fn receive_database(mut h: Host, move item: DatabaseImage, parent: str) {
+    h.tools.database_revision += 1
+    item.revision = h.tools.database_revision
+    item.chain = item.revision
+    if !parent.is_empty() && !item.body.is_empty() {
+        for img in h.tools.databases {
+            if img.origin == item.origin && img.name == item.name && !img.dirty &&
+                img.chain != 0 && image_digest(img.body) == parent { item.chain = img.chain }
+        }
+    }
+    let _ = replace_image(mut h.tools.databases, move item)
 }
 
 priv const IMAGE_MAX: u64 = 4_194_304
@@ -434,15 +454,20 @@ priv fn publish_database(mut rt: js.Runtime, db: u32, deleted: bool) {
     let revision = rt.host.tools.database_revision
     let prior = rt.host.slots.idb_database.at[db].image_revision
     let chain = revision
+    let parent = ""
     for img in rt.host.tools.databases {
         if img.origin == origin && img.name == name && img.revision == prior && img.chain != 0 &&
-            img.chain == rt.host.slots.idb_database.at[db].image_chain { chain = img.chain }
+            img.chain == rt.host.slots.idb_database.at[db].image_chain {
+            chain = img.chain
+            // Several local commits can share one controller delivery.
+            parent = if img.dirty { img.parent.clone() } else { image_digest(img.body) }
+        }
     }
     // Never refresh over local rows which could not be published. A stale
     // writer, recreate or external replacement starts a separate chain.
     if body.is_empty() { chain = 0 }
     rt.host.slots.idb_database.at[db].image_chain = 0
-    if replace_image(mut rt.host.tools.databases, DatabaseImage { origin, name, body, dirty: true, chain, revision }) {
+    if replace_image(mut rt.host.tools.databases, DatabaseImage { origin, name, body, dirty: true, parent, chain, revision }) {
         rt.host.slots.idb_database.at[db].image_chain = chain
         rt.host.slots.idb_database.at[db].image_revision = revision
     } else {

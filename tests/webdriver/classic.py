@@ -117,6 +117,18 @@ try:
                 raise AssertionError(wrong)
             except InvalidSelectorException:
                 pass
+        # Keys go after what a field holds, unless it is the active element already.
+        d.execute_script("document.body.insertAdjacentHTML('beforeend','<div id=keys><input value=hello><input value=hello>"
+                         "<textarea>one\\ntwo</textarea><div contenteditable>hello</div><input value=hello></div>')")
+        text, back, area, edit, active = d.find_elements(By.CSS_SELECTOR, "#keys > *")
+        text.send_keys(" world")
+        back.send_keys("\ue003" * 5)
+        area.send_keys("X")
+        edit.send_keys(" world")
+        d.execute_script("arguments[0].focus(); arguments[0].setSelectionRange(1, 1)", active)
+        active.send_keys("X")
+        got = d.execute_script("return [...document.querySelectorAll('#keys > *')].map(x => x.value ?? x.textContent)")
+        assert got == ["hello world", "", "one\ntwoX", "hello world", "hXello"], got
         # Touches may have broken sizes, uploads need all their files.
         d.execute("actions", {"actions": [{"type": "pointer", "id": "t", "parameters": {"pointerType": "touch"},
             "actions": [{"type": "pointerMove", "x": 1, "y": 1, "width": 0.1, "height": 0.1}]}]})

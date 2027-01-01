@@ -399,3 +399,14 @@
 {"html": "<h2>Key <code>#</code></h2>", "expected": "## Key `#`\n", "mode": "md", "roundtrip": true}
 {"html": "<p>Order #</p><h2> </h2><p>next</p>", "expected": "Order #\n\nnext\n", "mode": "md", "roundtrip": true}
 {"html": "<ul><li><h3>Item #</h3></li></ul>", "expected": "- ### Item \\#\n", "mode": "md", "roundtrip": true}
+{"html":"<p>See www.example.edu/~smith for more.</p><p>Open http://localhost/<b>name</b> first.</p>","expected":"See www.example.edu/~smith for more.\n\nOpen http://localhost/<!---->**name** first.\n","mode":"md","roundtrip":true}
+{"html":"<p>www.example.edu/~smith<i>name</i> https://example.org/x<code>id</code></p>","expected":"www.example.edu/~smith<!---->*name* https://example.org/x<!---->`id`\n","mode":"md","roundtrip":true}
+{"html":"<p>https://example.org/ <b>name</b> <a href='/'>www.example.edu</a><i>next</i></p>","expected":"https://example.org/ **name** [www.example.edu](https://example.org/)*next*\n","mode":"md","roundtrip":true}
+{"html":"<p>notwww.example.edu/~smith in text</p>","expected":"notwww.example.edu/\\~smith in text\n","mode":"md","roundtrip":true}
+{"html":"<p>HtTp://localhost/x<b>name</b> HTTPS://example.org/a<i>go</i></p>","expected":"HtTp://localhost/x<!---->**name** HTTPS://example.org/a<!---->*go*\n","mode":"md","roundtrip":true}
+{"html":"<p>https://example.org/<span>path</span><code>id</code></p>","expected":"https://example.org/path<!---->`id`\n","mode":"md","roundtrip":true}
+{"html":"<p>www.example.org/<span>~smith</span><b>name</b> <span>plain</span><i>next</i></p>","expected":"www.example.org/~smith<!---->**name** plain*next*\n","mode":"md","roundtrip":true}
+{"html": "<p>dir/www.example.org/~~draft~~</p>", "expected": "dir/www.example.org/\\~\\~draft\\~\\~\n", "mode": "md", "roundtrip": true}
+{"html": "<p>dir/<span>www.example.org/~~draft~~</span></p>", "expected": "dir/www.example.org/\\~\\~draft\\~\\~\n", "mode": "md", "roundtrip": true}
+{"html":"<p>ww<span>w.example.org/~smith</span><b>name</b></p>","expected":"www.example.org/~smith<!---->**name**\n","mode":"md","roundtrip":true}
+{"html":"<p>dir/ww<span>w.example.org/~~draft~~</span></p>","expected":"dir/www.example.org/\\~\\~draft\\~\\~\n","mode":"md","roundtrip":true}

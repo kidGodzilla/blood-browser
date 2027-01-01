@@ -100,7 +100,7 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
 }
 
 priv fn database_frame(item: web.DatabaseImage) -> str {
-    "{\"op\":\"database\",\"origin\":${q(item.origin)},\"name\":${q(item.name)},\"body\":${q(item.body)}}"
+    "{\"op\":\"database\",\"origin\":${q(item.origin)},\"name\":${q(item.name)},\"parent\":${q(item.parent)},\"body\":${q(item.body)}}"
 }
 
 priv fn database_image(v: std.json.Value) -> web.DatabaseImage {
@@ -132,8 +132,11 @@ priv fn send_databases(mut f: Front, ctx: u64, t: u64) needs { std.sys.Poll, Sys
 priv fn share_database(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
     if !web.replace_image(mut f.contexts[ctx].databases, database_image(v)) { return }
     let msg = v.encode()
+    // Popups share their opener's database images and transport, even after it closes.
+    let sender = host_of(f, from)
     for i in 0..f.targets.len() {
-        if i != from && f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
+        if i == sender || f.targets[i].host.is_some() { continue }
+        if f.targets[i].ctx == f.contexts[ctx].id { to_page(mut f, i, FRAME_CTL, 0, msg) }
     }
 }
 

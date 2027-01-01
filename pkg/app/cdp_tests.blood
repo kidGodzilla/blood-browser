@@ -198,6 +198,76 @@ test "Emulation.setEmulatedMedia resets omitted media features" {
     assert !p.host.o.reduced_motion && !p.host.o.more_contrast && !p.host.o.less_transparency && !p.host.o.less_data && !p.host.o.forced_colors
 }
 
+test "the languages of a list, the most wanted first" {
+    for t in [("", ""), ("fr_FR", "fr-FR"), ("fr-FR,fr;q=0.9", "fr-FR fr"), (" de;q=0.8, en", "en de"), ("fr;q=0,de;q=1", "de")
+        ("fr;q=0.1,de;q=0.8,fr;q=1", "fr de"), ("fr;q=1,de;q=0.8,FR;q=0.1", "fr de")
+        ("*", ""), ("fr_FR.UTF-8", ""), ("é,fr,fr;q=0.5", "fr"), ("a1,en;q=0.5,it; q=0.5,*;q=0.1", "en it")] {
+        std.test.assert_eq(t.0, std.text.join(listed_languages(t.0), " "), t.1)
+    }
+}
+
+test "navigator has the agent and language of the flags until a client overrides them" {
+    let config = cdp_config(["--user-agent=Flag/1", "--lang=fr-FR"], "")?.page
+    let c = Cdp {
+        id: "target", config: config.clone(), objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    set_identity(mut p, config)
+    let _ = p.set_content("<p>one", "https://example.test/")
+    let seen = "[navigator.userAgent,navigator.language]"
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"fr-FR\"]"
+    let set = std.json.Value.parse("{\"userAgent\":\"Client/2\",\"acceptLanguage\":\"de-DE,de\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", set)?
+    assert p.evaluate(seen)? == "[\"Client/2\",\"de-DE\"]"
+    let unset = std.json.Value.parse("{\"userAgent\":\"\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", unset)?
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"fr-FR\"]"
+    let locale = std.json.Value.parse("{\"locale\":\"es_ES\"}")?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", locale)?
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"es-ES\"]"
+    let none = std.json.Value.parse("{}")?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", none)?
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"fr-FR\"]"
+}
+
+test "navigator keeps to the language that servers are sent when overrides follow each other" {
+    let c = runtime_test_cdp()
+    c.config.language = "fr-FR"
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    set_identity(mut p, c.config)
+    let _ = p.set_content("<p>one", "https://example.test/")
+    let seen = "[navigator.userAgent,navigator.language]"
+    let both = std.json.Value.parse("{\"userAgent\":\"Client/2\",\"acceptLanguage\":\"de-DE,de\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", both.clone())?
+    let none = std.json.Value.parse("{}")?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", none.clone())?
+    assert c.net.language == "de-DE,de" && p.evaluate(seen)? == "[\"Client/2\",\"de-DE\"]"
+    // The next override has no language, so the one from the start is back.
+    let agent = std.json.Value.parse("{\"userAgent\":\"Client/3\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", agent.clone())?
+    assert c.net.language == "" && p.evaluate(seen)? == "[\"Client/3\",\"fr-FR\"]"
+    // But a locale that was set apart holds, whatever becomes of the agent.
+    let apart = std.json.Value.parse("{\"locale\":\"it-IT\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", both)?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", apart)?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", agent.clone())?
+    assert p.evaluate(seen)? == "[\"Client/3\",\"it-IT\"]"
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", none)?
+    assert p.evaluate("navigator.language")? == "\"it-IT\""
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", none)?
+    assert p.evaluate("navigator.language")? == "\"fr-FR\""
+    // BiDi has a command for each of the two, and neither undoes the other.
+    let locale = std.json.Value.parse("{\"locale\":\"es-ES\"}")?
+    let _ = page_emulate(mut c, mut p, "emulation.setLocaleOverride", locale)?
+    let _ = page_emulate(mut c, mut p, "emulation.setUserAgentOverride", agent)?
+    assert c.net.language == "es-ES" && p.evaluate(seen)? == "[\"Client/3\",\"es-ES\"]"
+}
+
 priv fn runtime_test_cdp() -> Cdp {
     let c = Cdp {
         id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
@@ -295,4 +365,18 @@ test "CDP detach drops only its own wait before a shared promise resolves" {
     check_waits(mut c, mut p)
     assert c.waits.is_empty() && c.objects.len() == 1
     assert c.objects.get_view(c.next_object) is .Some(r) && r.session == 2
+}
+
+test "CDP: the page settling budget comes from the launch command" {
+    let defaults = cdp_config(["serve", "--cdp"], "")?
+    assert page_options_of(defaults.page).settle_ms == 5000
+    let c = cdp_config(["serve", "--cdp", "--settle-ms", "12000"], "")?
+    let restored = std.json.decode<CdpPageConfig>(std.json.encode(c.page))?
+    assert page_options_of(restored).settle_ms == 12000
+    let pipe = cdp_config(["--remote-debugging-pipe", "--settle-ms=9000"], "")?
+    assert page_options_of(pipe.page).settle_ms == 9000
+    assert (try cdp_config(["serve", "--cdp", "--settle-ms=0"], "")).is_err()
+    assert (try cdp_config(["serve", "--cdp", "--settle-ms=3600001"], "")).is_err()
+    assert (try cdp_config(["serve", "--cdp", "--settle-ms=no"], "")).is_err()
+    assert (try cdp_config(["serve", "--cdp", "--webdriver", "--settle-ms=9000"], "")).is_err()
 }

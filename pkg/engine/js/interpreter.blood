@@ -10,6 +10,7 @@ pub fn Runtime.eval_external(mut rt: Runtime, source: str, name: str) -> Value f
 }
 
 priv fn eval_source(mut rt: Runtime, source: str, name: str, external: bool) -> Value fails { Throw } {
+    rt.unparsed = false
     rt.poll()?
     if source.len() > rt.heap_limit {
         rt.terminated = true
@@ -276,6 +277,8 @@ priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value f
     let handler = rt.handlers.len()
     let top = rt.top
     defer {
+        // A nested script may have failed to parse, but this invocation ran.
+        rt.unparsed = false
         rt.frames.truncate(depth)
         rt.handlers.truncate(handler)
         rt.top = top
@@ -287,6 +290,10 @@ priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value f
 }
 
 priv fn run_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails { Throw } {
+    // A redirected native operation acts for its caller. Script (including
+    // callbacks and accessors) acts for the document whose heap runs it.
+    let caller = std.mem.replace(mut rt.host.nav_from, web.NO_SLOT)
+    defer { rt.host.nav_from = caller }
     if rt.no_gc == rt.entry.level { return unwind_frames(mut rt, depth, handler)? }
     let before = enter(mut rt)
     defer { leave(mut rt, before) }

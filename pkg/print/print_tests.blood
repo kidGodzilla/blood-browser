@@ -37,6 +37,20 @@ test "paper, orientation, page cascade and sparse ranges" {
     assert set == [true,false,true,true,false]
 }
 
+test "content wider than the sheet shrinks the page, down to two thirds of its scale" {
+    let p = Paper { w:500.0,h:600.0,margin:base.Edges { t:50.0,r:50.0,b:50.0,l:50.0 } }
+    // It fits, up to rounding.
+    assert p.fit(0.0).scale == 1.0 && p.fit(400.0).scale == 1.0 && p.fit(400.4).scale == 1.0
+    let wide = p.fit(500.0)
+    assert std.f32.abs(wide.scale-0.8) < 0.0001 && std.f32.abs(wide.viewport().w-500.0) < 0.01
+    assert wide.w == 500.0 && wide.h == 600.0 && wide.margin.l == 50.0
+    assert std.f32.abs(p.fit(600.0).scale-p.fit(5000.0).scale) < 0.0001
+    assert std.f32.abs(p.fit(5000.0).viewport().w-600.0) < 0.01
+    // A scale that the caller asked for is what shrinks.
+    p.scale = 2.0
+    assert std.f32.abs(p.fit(250.0).scale-1.6) < 0.0001
+}
+
 test "conditional page rules, CSS comments, priority and percentage margins" {
     let sheet = css.parse_sheet("@media print { @page { margin:10% !important; size: 400px /* */ 500px; @top-left {content:'a;'} } } @media screen { @page {size:letter} } @page {margin:0}","")
     let p = paper("letter","0",false,1.0,[move sheet]) ?? Paper {}

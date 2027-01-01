@@ -243,7 +243,7 @@ priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: st
         p.close_heap(h)
         return "null"
     }
-    web.user_focus(mut p.runtimes[h.ix], target)
+    if action == "value" { web.user_focus_end(mut p.runtimes[h.ix], target) } else { web.user_focus(mut p.runtimes[h.ix], target) }
     if action == "clear" {
         if tag == "textarea" { web.HTMLTextAreaElement_set_value(mut p.runtimes[h.ix], n, "") }
         else if editable { web.set_text_content(mut p.runtimes[h.ix], n, "") }

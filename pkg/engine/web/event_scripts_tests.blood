@@ -50,3 +50,23 @@ test "events: secure pointer APIs are absent on nonlocal HTTP origins" {
     let _ = p.set_content("<div></div>","https://example.test/")
     assert p.evaluate("'getCoalescedEvents' in PointerEvent.prototype")? == "true"
 }
+
+test "events: a script parse failure allows jobs between error listeners, but rethrowing it does not" {
+    let p = input_page("""
+        <script>
+        var log=[], saved;
+        addEventListener('error', e=>{
+            e.preventDefault();
+            saved=e.error;
+            log.push('first');
+            queueMicrotask(()=>log.push('job'));
+        });
+        addEventListener('error', ()=>log.push('second'));
+        </script>
+        <script>if (</script>
+        <script>throw saved</script>
+        """)?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    assert p.evaluate("log.join(' ')")? == "\"first job second first second job\""
+}

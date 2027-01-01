@@ -21,6 +21,21 @@ export function errors({site,add,api,cli,serviceURL}) {
     assert(request_id);
     assert.deepEqual([r.status,await r.json()],[status,{error:{code,message},request_id}]);
   });
+  // One page is rendered in the command's own process, several in others that are stopped at the deadline.
+  for (const count of [1,2]) add('exit/console/'+count,async()=>{
+    const page = 'data:text/html,'+encodeURIComponent('<script>console.warn("a\\nb");null.x</script>');
+    const c = await cli(['text','--console','--json','--timeout','700','--wait-function','false',...Array(count).fill(page)]);
+    assert.equal(c.code,5);
+    const rows = c.stdout.toString().trim().split('\n').map(s=>JSON.parse(s));
+    assert.equal(rows.length,count);
+    for (const row of rows) {
+      assert.equal(row.error.code,'timeout');
+      assert.deepEqual(row.console.map(l=>l.level),['warn','error']);
+      assert.equal(row.console[0].text,'a\nb');
+      assert(row.console[1].text.startsWith('Uncaught TypeError: '));
+    }
+    assert(c.stderr.includes('page '+count+': console warn: a\\nb ('),c.stderr);
+  });
   const ranges = {width:[1,16384],height:[1,16384],timeout_ms:[1,3600000],quality:[1,100],delay_ms:[0,600000]};
   function failure(id,op,body,status,code,message) {
     add('errors/'+id,()=>api(op,body,(out,r)=>{

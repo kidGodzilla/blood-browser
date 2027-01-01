@@ -74,6 +74,22 @@ constrained hosts; memory-heavy pages may fail earlier with the same
 cap. Allow for all the pages open at once. The render pool's `--memory-mb`
 setting does not change this limit.
 
+## Page script budget
+
+By default, a page script or timer callback can run for up to 5000 ms.
+If a large bundle runs out of time before the page mounts, set
+`--settle-ms` when starting the browser, for example:
+
+```sh
+blood-browser serve --cdp --settle-ms=12000
+```
+
+The same flag works with `--remote-debugging-port` and
+`--remote-debugging-pipe`. The range is 1 to 3600000 ms. It is an
+upper bound, not a delay. A larger value also lets runaway scripts
+occupy the page for longer. It does not extend a client timeout or
+guarantee that a terminated script can run its `finally` block.
+
 ## Page process lifetime
 
 By default CDP and WebDriver may sequentially reuse an automation process.

@@ -4,8 +4,9 @@ priv fn text_control(d: dom.Document, n: base.NodeId) -> bool {
     html_tag(d, n) == "textarea" || input_type(d, n) is "text" | "search" | "tel" | "url" | "password"
 }
 
-priv fn control_text(rt: js.Runtime, n: base.NodeId) -> str {
-    if html_tag(rt.host.doc, n) == "textarea" { HTMLTextAreaElement_value(rt, n) } else { HTMLInputElement_value(rt, n) }
+priv fn control_text(rt: js.Runtime, n: base.NodeId) -> str { field_text(rt.host, n) }
+priv fn field_text(h: Host, n: base.NodeId) -> str {
+    if html_tag(h.doc, n) == "textarea" { textarea_value(h, n) } else { input_value(h, n) }
 }
 
 priv fn selection(rt: js.Runtime, n: base.NodeId) -> (u32, u32, str) {

@@ -438,8 +438,8 @@ test "insertText fits the remaining UTF-16 budget after replacing a selection" {
     let _ = p.evaluate("z.focus()")?
     insert_text(mut p, "123")
     assert p.evaluate("z.value")? == r#""123""#
-    assert p.evaluate("!z.validity.tooLong && z.checkValidity()")? == "true"
-    assert p.evaluate("z.removeAttribute('maxlength');z.setAttribute('minlength','5');!z.validity.tooShort && z.checkValidity()")? == "true"
+    assert p.evaluate("!z.validity.tooLong && z.checkValidity() && z.matches(':valid')")? == "true"
+    assert p.evaluate("z.removeAttribute('maxlength');z.setAttribute('minlength','5');!z.validity.tooShort && z.checkValidity() && z.matches(':valid') && !z.matches(':invalid')")? == "true"
 }
 
 /// Puts `text` over what is selected from `a` to `b` of `value`, then types a mark where the caret is.

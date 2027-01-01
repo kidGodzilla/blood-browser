@@ -55,7 +55,7 @@ priv fn request_block(value: str) -> net.RequestBlock fails { ApiError } {
 
 /// Only these launch switches also consume a value in the next argument.
 priv fn launch_takes_value(name: str) -> bool {
-    name is "--port" | "--remote-debugging-port" | "--host" | "--token" | "--max-clients" | "--window-size" | "--user-agent" | "--proxy-server" | "--page-memory-mb" | "--allow-origin"
+    name is "--port" | "--remote-debugging-port" | "--host" | "--token" | "--max-clients" | "--window-size" | "--user-agent" | "--proxy-server" | "--page-memory-mb" | "--allow-origin" | "--settle-ms"
 }
 
 /// Chrome's flags that mean something here. The many others it takes are accepted and ignored: launchers
@@ -102,6 +102,11 @@ priv fn cdp_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
             "--block-request" => {
                 if c.page.block_requests.len() >= 128 { fail bad("At most 128 request rules") }
                 c.page.block_requests.push(request_block(value)?)
+            }
+            "--settle-ms" => {
+                if !wants_cdp(args) || webdriver_mode { fail bad("--settle-ms requires a CDP launch without WebDriver") }
+                c.page.settle_ms = number_in(name, value, 3_600_000)?
+                if c.page.settle_ms == 0 { fail bad("--settle-ms must be positive") }
             }
             "--page-memory-mb" => {
                 if webdriver_mode || (serve && !cdp_mode) || (!serve && !wants_cdp(args)) { fail bad("--page-memory-mb requires serve --cdp or a CDP launcher") }

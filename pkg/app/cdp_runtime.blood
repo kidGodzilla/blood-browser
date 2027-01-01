@@ -91,17 +91,18 @@ priv fn run_got(mut rt: js.Runtime, code: Code, how: Give, await_it: bool, n: u6
 }
 
 /// Run code in a world. The answer, or `None` when it waits for a promise.
-priv fn run_in(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code) -> Option<str> fails { CdpError } {
+priv fn run_in(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, gesture: bool = false) -> Option<str> fails { CdpError } {
     let made: Option<js.Root> = .None
-    run_keep(mut c, mut p, session, id, how, await_it, code, mut made)?
+    run_keep(mut c, mut p, session, id, how, await_it, code, mut made, gesture)?
 }
 
-priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, mut made: Option<js.Root>) -> Option<str> fails { CdpError } {
+priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, mut made: Option<js.Root>, gesture: bool) -> Option<str> fails { CdpError } {
     let frame = find_world(c, how.ctx) ?? fail cdp_fail("Cannot find context with specified id")
     let doc = c.frames[frame].doc
     let b = Book { next: c.next_object, made: [] }
     c.exceptions += 1
     let h = open_context(c, mut p, how.ctx)?
+    if gesture { p.runtimes[h.ix].host.user_gesture() }
     if how.limit > 0 { p.runtimes[h.ix].set_deadline(std.perf.now_ns() + how.limit * 1_000_000) }
     p.runtimes[h.ix].host.tools.asked = true
     let got = run_got(mut p.runtimes[h.ix], code, how, await_it, c.exceptions, mut made, mut b)
@@ -353,7 +354,6 @@ priv fn source_name(text: str) -> str {
 }
 
 priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
-    if j_bool(v, "userGesture", false) { p.user_gesture() }
     match method {
         "Runtime.enable" => {
             let was = false
@@ -381,7 +381,7 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
             let name = source_name(source)
             let helpers = if j_bool(v, "includeCommandLineAPI", false) { add_helpers(mut c, mut p, ctx) } else { "" }
             defer { drop_helpers(mut c, mut p, ctx, helpers) }
-            return run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Script { source, name })?
+            return run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Script { source, name }, j_bool(v, "userGesture", false))?
         }
         "Runtime.callFunctionOn" => return call_function(mut c, mut p, session, id, v)?
         "Runtime.getProperties" => return .Some(get_properties(mut c, mut p, session, v)?)
@@ -481,7 +481,7 @@ priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std
     }
     let how = give_of(c, v, ctx)
     if !j_has(v, "objectGroup") && inherited_group != "" { how.group = inherited_group }
-    run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known: .None, on, args })?
+    run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known: .None, on, args }, j_bool(v, "userGesture", false))?
 }
 
 priv fn get_properties(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) -> str fails { CdpError } {

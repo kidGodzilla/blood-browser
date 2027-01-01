@@ -137,9 +137,7 @@ priv fn blend_step(a: base.Color, b: base.Color, t: f32) -> base.Color {
 priv fn byte_step(a: u8, b: u8, t: f32) -> u8 { std.f32.round(a.to_f32()+(b.to_f32()-a.to_f32())*t).to_u8() }
 
 priv fn option_chosen(d: dom.Document,n: base.NodeId) -> bool {
-    let flags = d.at(n).flags
-    if flags & dom.F_CHECKED_DIRTY != 0 { flags & dom.F_CHECKED != 0 }
-    else { d.has_attr(n,base.atom.SELECTED) }
+    d.at(n).flags & dom.F_CHECKED != 0
 }
 
 priv fn selected_label(d: dom.Document, n: base.NodeId) -> str {

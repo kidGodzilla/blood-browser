@@ -53,6 +53,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         let start_ns = std.perf.now_ns()
         let id = p.host.start_control_navigation(move req)
         c.frames[frame].pending_request = id.raw
+        c.frames[frame].pending_tool = c.tools.seq
         c.frames[frame].pending_start = start_ns
         c.frames[frame].pending_loader = loader.clone()
         return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$loader\"}")
@@ -142,7 +143,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     req.cache = c.net.reload
     let start_ns = std.perf.now_ns()
     let id = p.host.start_control_navigation(move req)
-    c.nav = .Some(Nav { req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
+    c.nav = .Some(Nav { tool_seq: c.tools.seq, req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
     .None
 }
 
@@ -212,7 +213,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
                 redirect_referrer(mut req, previous.req, head)
             } else { req.referer_source = "" }
             let id = p.host.start_control_navigation(move req)
-            c.nav = .Some(Nav { req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns })
+            c.nav = .Some(Nav { tool_seq: nav.tool_seq, req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns })
             return
         }
         nav_failed(mut c, mut p, "net::ERR_TOO_MANY_REDIRECTS")
@@ -221,6 +222,13 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
     let attached = std.text.trim_view(web.header(head, "content-disposition"))
     let download = std.text.eq_ignore_ascii_case(attached[..attached.find(";") ?? attached.len()].trim(), "attachment")
     if head.status == 204 || head.status == 205 || download || net.download_type(head.headers) {
+        // Chrome shows its error page for a file that comes with an HTTP error, and downloads nothing.
+        if head.status < 200 || head.status > 299 {
+            request_failed(mut c, nav.req, "net::ERR_INVALID_RESPONSE", false)
+            p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
+            nav_failed(mut c, mut p, "net::ERR_INVALID_RESPONSE")
+            return
+        }
         // The document loader stops even when a download keeps using
         // the connection. A renderer-requested navigation needs exactly
         // one terminal event or automation waits forever for its commit.
@@ -229,7 +237,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
             p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
             if c.driver.session != 0 { c.driver.failed = "net::ERR_ABORTED" }
         } else {
-            nav_download(mut c, mut p, nav.req, head, nav.url)
+            nav_download(mut c, mut p, nav.req, head, nav.url, nav.tool_seq)
             c.nav_file = true
         }
         nav_failed(mut c, mut p, "net::ERR_ABORTED")
@@ -251,6 +259,8 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
     p.host.timing_control_navigation(nav.req, net.Request { url: nav.url.clone(), dest: .Document, mode: .Navigate }, nav.start_ns)
     p.host.loads.insert(nav.req, web.Pending { doc: p.top, what: .Document })
     p.host.active += 1
+    // A synchronous request during pagehide can queue more of this response.
+    backlog.append_move(std.mem.take(mut p.host.backlog))
     let waiting = backlog.any({ e => match e { .Head { id, .. } => id.raw == nav.req, _ => false } })
     p.host.backlog = move backlog
     let done = head.clone()
@@ -271,7 +281,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
 }
 
 priv fn nav_failed(mut c: Cdp, mut p: web.Page, error: str) {
-    if c.tools.seq != 0 {
+    if c.tools.seq != 0 && c.nav is .Some(owner) && owner.tool_seq == c.tools.seq {
         if c.nav_file { c.tools.file = true }
         else { c.tools.navigation_error = base.own(error) }
     }
@@ -291,6 +301,7 @@ priv struct Steps { commit: bool = false, dom: bool = false, load: bool = false,
 
 /// A navigation whose response hasn't come.
 priv struct Nav {
+    tool_seq: u64 = 0
     req: u64
     frame: u32
     url: str
@@ -434,6 +445,7 @@ priv const IDLE_AFTER: u64 = 500_000_000
 priv fn next_look(c: Cdp, p: web.Page) -> u64 {
     let now = std.perf.now_ns()
     let far = now + 3_600_000_000_000
+    if c.leave_by != 0 { far = c.leave_by }
     for f in c.frames { if f.live && f.go is .Some(g) { far = std.num.min(far, std.num.max(now, g.0)) } }
     if c.tools.seq != 0 {
         let when = if c.tools.ready > now { c.tools.ready } else { now + 10_000_000 }
@@ -516,13 +528,19 @@ priv fn history_to(mut c: Cdp, mut p: web.Page, n: u64) fails { CdpError } {
 
 priv fn redirect_status(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
 
-priv fn take_body(mut to: net.Request, from: net.Request) {
+priv fn take_submission_policy(mut to: net.Request, from: net.Request) {
     // A navigation controlled by DevTools rebuilds the request, including
     // for an embedded frame. Preserve the initiating client's restrictions.
     to.referer_policy = from.referer_policy.clone()
     to.referer_source = from.referer_source.clone()
     to.chain.secure_context = from.chain.secure_context
     to.chain.form_submission = from.chain.form_submission
+    to.form_action = from.form_action.clone()
+    to.form_origin = from.form_origin.clone()
+}
+
+priv fn take_body(mut to: net.Request, from: net.Request) {
+    take_submission_policy(mut to, from)
     to.body = from.body.clone()
     to.blob_upload = from.blob_upload
     to.disk_parts = from.disk_parts.clone()
@@ -546,11 +564,11 @@ priv fn redirect_referrer(mut next: net.Request, old: net.Request, head: net.Hea
 
 priv fn redirect_upload(mut next: net.Request, old: net.Request, status: u16) {
     next.cache = old.cache
-    // A redirect may drop the body without changing who submitted it.
-    next.chain.secure_context = old.chain.secure_context
-    next.chain.form_submission = old.chain.form_submission
+    if !old.form_action.is_empty() { next.chain.hops = old.chain.hops + 1 }
     next.chain.dropped_body = old.chain.dropped_body
     if status == 303 && old.method != "HEAD" || ((status == 301 || status == 302) && old.method == "POST") {
+        // A redirect may drop the body without changing who submitted it.
+        take_submission_policy(mut next, old)
         next.chain.dropped_body = next.chain.dropped_body || old.method != "GET"
         return
     }
@@ -577,6 +595,7 @@ priv fn cancel_frame_request(mut c: Cdp, mut p: web.Page, frame: u32) {
     let raw = c.frames[frame].pending_request
     if raw == 0 { return }
     c.frames[frame].pending_request = 0
+    c.frames[frame].pending_tool = 0
     abort_control(mut c, mut p, raw)
     request_failed(mut c, raw, "net::ERR_ABORTED", true)
 }
@@ -585,12 +604,17 @@ priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, respons
     let ix = c.frames.find_index({ f => f.live && f.pending_request == id.raw }) ?? return
     let frame = ix.to_u32()
     c.frames[frame].pending_request = 0
+    let seq = std.mem.take(mut c.frames[frame].pending_tool)
     let loader = std.mem.take(mut c.frames[frame].pending_loader)
     let start_ns = c.frames[frame].pending_start
     if response is .Some(head) && head.status != 204 && head.status != 205 {
         let field = web.header(head, "content-disposition")
         if std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment") || net.download_type(head.headers) {
-            nav_download(mut c, mut p, id.raw, head, head.url)
+            if head.status < 200 || head.status > 299 {
+                if seq != 0 && seq == c.tools.seq { c.tools.refused = head.status }
+                request_failed(mut c, id.raw, "net::ERR_INVALID_RESPONSE", false)
+                p.host.io.send(.Cancel(id))
+            } else { nav_download(mut c, mut p, id.raw, head, head.url, seq) }
         } else {
             let from = committed_referrer(c, id.raw, head)
             c.drop_worlds(mut p, frame)

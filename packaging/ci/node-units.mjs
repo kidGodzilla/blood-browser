@@ -12,6 +12,7 @@ const minimum = {
   'bench/history/test.mjs': 4,
   'bench/live/run.test.mjs': 1,
   'bench/test.mjs': 16,
+  'packaging/npm/test/pipe.cjs': 1,
   'packaging/npm/test/update.cjs': 1,
   'packaging/publish.test.mjs': 11,
   'tests/lab/capture_extent.test.mjs': 3,

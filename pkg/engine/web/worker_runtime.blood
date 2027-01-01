@@ -394,7 +394,7 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
         run_worker(mut rt, ix) catch { js.Throw { v } => {
             // Keep the exception rooted until the controller has reported
             // it in the worker's own execution context.
-            if rt.host.platform.workers[ix].loaded { tools_exception(mut rt, v, false) }
+            if rt.host.platform.workers[ix].loaded { tools_exception(mut rt, v, false); console_exception(mut rt, v, false, .None) }
             retire_worker(mut rt.host,ix)
             let doc = rt.host.platform.workers[ix].owner
             let target = rt.host.platform.workers[ix].endpoint

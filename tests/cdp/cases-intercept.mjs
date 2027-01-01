@@ -201,6 +201,26 @@ t('download cancel during transfer', async ({page, base, eq}) => {
   eq(await download.failure(), 'canceled');
 });
 
+t('a download link answered with an HTTP error is canceled', async ({page, base, eq}) => {
+  for (const path of ['/missing', '/download-status?code=404', '/download-status?code=500', '/download-status?code=207']) {
+    await page.goto(base+'/');
+    const wait = page.waitForEvent('download');
+    await page.evaluate(href => { const a=document.createElement('a'); a.href=href; a.download='wanted.txt'; document.body.appendChild(a); a.click(); }, path);
+    const download = await wait;
+    eq(download.suggestedFilename(), 'wanted.txt');
+    eq(await download.failure(), 'canceled');
+    eq(page.url(), base+'/');
+  }
+});
+
+t('an attachment with an HTTP error fails the navigation and downloads nothing', async ({page, base, ok, eq}) => {
+  let downloads = 0;
+  page.on('download', () => downloads++);
+  const error = await page.goto(base+'/download-status?code=404').catch(e => e);
+  ok(/ERR_INVALID_RESPONSE/.test(error?.message), error?.message);
+  eq(downloads, 0);
+});
+
 t('data URL download', async ({page, base, eq}) => {
   const fs = await import('node:fs/promises');
   await page.goto(base+'/');

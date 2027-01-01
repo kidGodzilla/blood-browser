@@ -3,6 +3,7 @@
 namespace app
 
 priv struct Download {
+    tool_seq: u64 = 0
     req: u64
     guid: str
     body: std.bytes.Bytes
@@ -92,6 +93,26 @@ priv fn safe_name(s: str) -> str {
     if t is "" | "." | ".." { "download" } else { t }
 }
 
+/// Whether Chrome saves the body of this answer. It cancels the download for any other status: an error
+/// page is not the file. Part of a file counts only if it starts at the first byte.
+priv fn saves_body(head: net.Head) -> bool {
+    if head.status == 206 {
+        let range = web.header(head, "content-range")
+        if range.len() < 11 || !std.text.eq_ignore_ascii_case(range[..6], "bytes ") { return false }
+        let dash = range.find("-") ?? return false
+        let slash = range.find("/") ?? return false
+        if dash <= 6 || slash <= dash + 1 || slash + 1 >= range.len() { return false }
+        for i in 6..range.len() {
+            if i != dash && i != slash && (range.byte(i) < '0' || range.byte(i) > '9') { return false }
+        }
+        let first = std.num.parse_u64(range[6..dash]) ?? return false
+        let last = std.num.parse_u64(range[dash + 1..slash]) ?? return false
+        let total = std.num.parse_u64(range[slash + 1..]) ?? return false
+        return first == 0 && last < total
+    }
+    head.status is 200 | 201 | 202 | 203
+}
+
 pub fn Cdp.begin_download(mut c: Cdp, guid: str, url: str, name: str) {
     c.tell_front("{\"op\":\"download\",\"guid\":\"$guid\",\"url\":${q(url)},\"name\":${q(name)},\"frameId\":\"${c.frames[0].id}\"}")
 }
@@ -101,11 +122,12 @@ pub fn Cdp.end_download(mut c: Cdp, guid: str, body: [u8]) {
 }
 
 /// The navigation `id` turned out to be a file: keep its body for the client.
-priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: str) {
+priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: str, tool_seq: u64 = 0) {
     let guid = c.fresh_id()
     c.begin_download(guid, url, suggested_name(head, url, ""))
     p.host.io.tap.bodies = true
-    c.downloads.push(Download { req: id, guid, announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0, body: std.bytes.Bytes.new() })
+    c.downloads.push(Download { tool_seq, req: id, guid: guid.clone(), announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0, body: std.bytes.Bytes.new() })
+    if !saves_body(head) { refuse_download(mut c, mut p, guid, head.status) }
 }
 
 /// Links with `download` that were followed since the last turn.
@@ -120,11 +142,11 @@ priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
         }
         p.host.io.tap.bodies = true
         let id = p.host.io.start(net.Request { url: l.0.clone(), dest: .Other, stream: true, referrer: p.host.doc.url.clone() })
-        c.downloads.push(Download { req: id.raw, guid, name: l.1.clone(), url: l.0.clone(), body: std.bytes.Bytes.new() })
+        c.downloads.push(Download { tool_seq: c.tools.seq, req: id.raw, guid, name: l.1.clone(), url: l.0.clone(), body: std.bytes.Bytes.new() })
     }
 }
 
-priv fn download_head(mut c: Cdp, id: u64, head: net.Head) {
+priv fn download_head(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head) {
     let i = c.downloads.find_index({ d => d.req == id }) ?? return
     if c.downloads[i].announced { return }
     let guid = c.downloads[i].guid.clone()
@@ -133,6 +155,16 @@ priv fn download_head(mut c: Cdp, id: u64, head: net.Head) {
     c.downloads[i].announced = true
     c.downloads[i].total = std.num.parse_u64(web.header(head, "content-length")) ?? 0
     c.begin_download(guid, url, name)
+    if !saves_body(head) { refuse_download(mut c, mut p, guid, head.status) }
+}
+
+/// End an announced download without a file, and don't wait for the rest of the error page.
+priv fn refuse_download(mut c: Cdp, mut p: web.Page, guid: str, status: u16) {
+    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":true}")
+    // A late answer must not fail the next tool call.
+    let seq = c.tools.seq
+    if seq != 0 && c.downloads.any({ d => d.guid == guid && d.tool_seq == seq }) { c.tools.refused = status }
+    cancel_download(mut c, mut p, guid)
 }
 
 priv fn cancel_download(mut c: Cdp, mut p: web.Page, guid: str) {

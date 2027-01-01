@@ -12,7 +12,9 @@ all pages, no furniture, backgrounds or tags. Width and height are screenshot op
 for custom paper use e.g. `--paper '6in 9in'`. A size without units means CSS
 pixels. CSS @page overrides the requested paper and margins. Margins use
 CSS top/right/bottom/left order. Scale changes available layout space and
-content size together, not the physical sheet. Ranges are one-based, in
+content size together, not the physical sheet. A page with content wider than
+the sheet is laid out wider and scaled down to fit, to two thirds of the scale
+at most, as in Chromium; what is wider still is cut off. Ranges are one-based, in
 document order without duplicates. Headers use the document title, footers
 use the original page number and total; leave at least 12px for each.
 

@@ -7,6 +7,15 @@ test "computed visibility, block overrides and pre-line do not leak across sibli
     assert markdown(d, .Some(s), Options {}) == "Ayes\n\nB C  \nD\n\nE\n"
 }
 
+test "hidden text is counted only in the selected subtree" {
+    let d = page("<div><span>hidden</span></div><p> </p>")
+    let s = styled(mut d, "div, p {visibility:hidden}")
+    let (all, hidden) = text_with_visibility_at(d, .Some(s), Options {}, d.root)
+    assert all.is_empty() && hidden
+    let (part, blank) = text_with_visibility_at(d, .Some(s), Options {}, d.find(d.root, base.atom.P))
+    assert part.is_empty() && !blank
+}
+
 test "checkbox reflects a live change, not just its default" {
     let d = page("<ul><li><input type=checkbox checked>Go</ul>")
     let n = d.find(d.root, base.atom.INPUT)

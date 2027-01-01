@@ -216,6 +216,31 @@ test "selective reading values prose over link lists, but not a tiny teaser over
     assert text(short, .None, o).contains("actual post")
 }
 
+test "a class or ID name takes neither the main element nor an article out of the reading" {
+    let o = Options { main_only: true }
+    let rest = "<div class=footer-widgets><p>Trail Notes is a small team that has written about walking since 1998. We print a yearly guide, run a mailing list and answer letters from readers. Write to us about broken gates and missing signs.</p></div>"
+    let story = "The path follows the river for six miles and climbs to the old mill. Bring water, good shoes and a paper map, since phones lose signal in the valley. The last bus back leaves the mill at five."
+    for wrap in ["<div class=content-sidebar-wrap><main>", "<div id=menu><div class=cookie-page><main class=newsletter>", "<div class=content-sidebar-wrap><div role=main class=paywall>", "<article class='post category-cookies'>"] {
+        let d = page("$wrap<h1>River walk</h1><p>$story</p><div class=sidebar><article>Side story</article></div><ul class=related-posts><li><article>Next walk</article></ul></article></main></div></div>$rest")
+        assert text(d, .None, o) == "River walk\n\n$story"
+        assert markdown(d, .None, o) == "# River walk\n\n$story\n"
+    }
+    // The wrapper can be in the shadow tree whose slot shows the main element.
+    let d = page("<my-page><template shadowrootmode=open><div class=content-sidebar-wrap><slot></slot></div></template><main><h1>River walk</h1><p>$story</p></main></my-page>$rest")
+    assert text(d, .None, o) == "River walk\n\n$story"
+    // A main element that only waits in a template protects nothing around it.
+    // Neither does one that is hidden, itself or by what is around it.
+    for inside in ["<template><main></main></template>", "<main hidden></main>", "<div hidden><main></main><div role=main></div></div>", "<dialog><main>Hi</main></dialog>"] {
+        let d = page("<div class=cookie-banner>$inside$rest</div><p>Short post</p>")
+        assert text(d, .None, o).contains("Short post")
+    }
+    let d = page("<div class=content-sidebar-wrap><main><p>$story</p><p><a href='/map'>Map</a></p></main></div>")
+    assert links(d, .None, o).len() == 1
+    // The tag and the role still count.
+    let d = page("<main><p>$story</p><aside><article>Side story</article></aside><article role=complementary>Card</article></main>")
+    assert text(d, .None, o) == story
+}
+
 test "links compare numeric ports before deciding origin and duplicates" {
     let d = page("<a href='https://example.org:0443/tea'>First</a><a href='/tea'>Second</a>")
     let ls = links(d, .None, Options {})
@@ -367,4 +392,50 @@ test "dateModified time itemprop accepts token lists without becoming published"
     assert option(modified, "modified") == "2026-02-03" && option(modified, "published") == ""
     let later = std.json.Value.parse(metadata(page("<time itemprop='author dateModified' datetime=2026-02-03>3 February</time><time datetime=2026-02-04>4 February</time>")))?
     assert option(later, "modified") == "2026-02-03" && option(later, "published") == "2026-02-04"
+}
+
+test "hidden or excluded main cannot rescue a noisy wrapper in selective reading" {
+    let o = Options { main_only: true }
+    let noise = ""
+    for _ in 0..45 { noise.push("Noise ") }
+    for decoy in ["<main class=gone>Hidden</main>", "<nav><main>Nested</main></nav>", "<div role=navigation><div role=main>Nested</div></div>", "<my-box><template shadowrootmode=open>Empty</template><main>Unslotted</main></my-box>"] {
+        let d = page("<div class=cookie-banner>$decoy<p>$noise</p></div><main>Story</main>")
+        let s = styled(mut d, ".gone{visibility:hidden}")
+        assert text(d, .Some(s), o) == "Story"
+        assert markdown(d, .Some(s), o) == "Story\n"
+    }
+    let d = page("<div class=sidebar><main class=gone><p>Story</p></main></div><footer>Footer</footer>")
+    let s = styled(mut d, ".gone{visibility:hidden}p{visibility:visible}")
+    assert text(d, .Some(s), o) == "Story"
+}
+
+test "explicit ad and related article cards are not the story in main" {
+    let o = Options { main_only: true }
+    let d = page("<main><h1>River</h1><p>Walk</p><article class=related-posts>OTHER</article><article class=advert>BUY</article></main>")
+    assert text(d, .None, o) == "River\n\nWalk"
+    assert markdown(d, .None, o) == "# River\n\nWalk\n"
+}
+
+test "unused main fallback and assigned cards do not promote noise" {
+    let o = Options { main_only: true }
+    let noise = ""
+    for _ in 0..55 { noise.push("Noise ") }
+    let banner = page("<my-box><template shadowrootmode=open><div class=cookie-banner><slot><main>Fallback</main></slot><p>$noise</p></div></template><span>Assigned</span></my-box><main>Story</main>")
+    let card = page("<my-box><template shadowrootmode=open><main>Story<slot></slot></main></template><article class=advert>$noise</article></my-box>")
+    for d in [banner, card] {
+        assert text(d, .None, o) == "Story"
+        assert markdown(d, .None, o) == "Story\n"
+    }
+}
+
+test "nested invisible main regions protect only restored text" {
+    let nest = ""
+    for _ in 0..32 { nest.push("<div role=main>") }
+    for inner in ["Hidden", "<p>Story</p>"] {
+        let d = page("<div class=cookie-banner>$nest$inner")
+        let s = styled(mut d, "div{visibility:hidden}p{visibility:visible}")
+        let tags = tag_table(d, true)
+        let keep = main_path(d, .Some(s), tags, class_flags(d))
+        assert keep.contains(d.find(d.root, base.atom.DIV).ix) == (inner != "Hidden")
+    }
 }

@@ -61,13 +61,14 @@ pub fn option_disabled(d: dom.Document, n: base.NodeId) -> bool {
 }
 
 priv fn option_marked(d: dom.Document, n: base.NodeId) -> bool {
-    let bits = d.at(n).flags
-    if bits & dom.F_CHECKED_DIRTY != 0 { bits & dom.F_CHECKED != 0 } else { has_html(d, n, "selected") }
+    d.at(n).flags & dom.F_CHECKED != 0
 }
 
-priv fn option_mark(mut d: dom.Document, n: base.NodeId, value: bool) {
-    html_flag(mut d, n, dom.F_CHECKED_DIRTY, true)
-    html_flag(mut d, n, dom.F_CHECKED, value)
+// Only the option chosen by the setter stops following its selected attribute.
+// Deselecting a sibling must preserve that sibling's dirtiness.
+priv fn choose_option(mut d: dom.Document, n: base.NodeId, chosen: bool) {
+    if chosen { html_flag(mut d, n, dom.F_CHECKED_DIRTY, true) }
+    html_flag(mut d, n, dom.F_CHECKED, chosen)
 }
 
 priv fn selected_items(d: dom.Document, owner: base.NodeId) -> Vec<base.NodeId> {
@@ -94,7 +95,7 @@ priv fn shows_fallback(d: dom.Document, owner: base.NodeId) -> bool {
 priv fn select_only(mut d: dom.Document, owner: base.NodeId, which: base.NodeId) {
     html_flag(mut d, owner, dom.F_CHECKED_DIRTY, which.is_none())
     let options = select_items(d, owner)
-    for n in options { option_mark(mut d, n, n == which) }
+    for n in options { choose_option(mut d, n, n == which) }
     sync_choice(mut d, owner, false)
 }
 
@@ -103,7 +104,7 @@ pub fn Option_new(mut d: dom.Document, text: str, value: Option<str>, default_se
     html_text(mut d, n, text)
     if value is .Some(s) { d.set_attr(n, base.atom.VALUE, s) }
     if default_selected { d.set_attr(n, base.atom.SELECTED, "") }
-    if default_selected != selected { option_mark(mut d, n, selected) }
+    html_flag(mut d, n, dom.F_CHECKED, selected)
     n
 }
 
@@ -178,9 +179,15 @@ pub fn HTMLOptionElement_selected(d: dom.Document, this: base.NodeId) -> bool {
 }
 pub fn HTMLOptionElement_set_selected(mut d: dom.Document, this: base.NodeId, value: bool) {
     let owner = option_select(d, this)
+    // A same-value assignment leaves a clean option following its selected attribute.
+    if value == option_marked(d, this) { return }
     if owner.is_some() { html_flag(mut d, owner, dom.F_CHECKED_DIRTY, false) }
     if owner.is_some() && !has_html(d, owner, "multiple") && value { select_only(mut d, owner, this) }
-    else { option_mark(mut d, this, value); if owner.is_some() { sync_choice(mut d, owner, false) } }
+    else {
+        html_flag(mut d, this, dom.F_CHECKED_DIRTY, true)
+        html_flag(mut d, this, dom.F_CHECKED, value)
+        if owner.is_some() { sync_choice(mut d, owner, false) }
+    }
 }
 
 pub fn HTMLSelectElement_type(d: dom.Document, this: base.NodeId) -> str {
@@ -217,7 +224,7 @@ pub fn HTMLSelectElement_set_value(mut d: dom.Document, this: base.NodeId, value
     let found = false
     for n in list {
         let yes = !found && HTMLOptionElement_value(d, n) == value
-        option_mark(mut d, n, yes)
+        choose_option(mut d, n, yes)
         if yes { found = true }
     }
     html_flag(mut d, this, dom.F_CHECKED_DIRTY, !found)
@@ -315,12 +322,32 @@ pub fn HTMLOptionsCollection_indexed_set(mut rt: js.Runtime, this: Handle, i: u3
     HTMLSelectElement_indexed_set(mut rt, n, i, option)?
 }
 
-/// Descendant selectedcontent elements represent the current option, not
-/// themselves part of the list. Exclude nested selects and disabled targets.
-priv fn sync_choice(mut d: dom.Document, select: base.NodeId, structural: bool) {
-    if !d.has_selected_content || d.clone_bytes == 0 || select.is_none() || d.at(select).flags & dom.F_PARSER_OPEN != 0 { return }
+// An inserted selected option wins even when it precedes the old choice.
+// Otherwise keep the current choice, or remember the first enabled option.
+priv fn sync_single(mut d: dom.Document, select: base.NodeId, preferred: base.NodeId) {
+    if preferred.is_some() && d.is_element(preferred, base.atom.OPTION) && option_marked(d, preferred) && option_select(d, preferred) == select {
+        let items = select_items(d, select)
+        for other in items {
+            if other != preferred { html_flag(mut d, other, dom.F_CHECKED, false) }
+        }
+        return
+    }
+    if !shows_fallback(d, select) { return }
+    let first = base.NO_NODE
+    let n = option_from(d, select, d.at(select).first)
+    while n.is_some() {
+        if option_marked(d, n) { return }
+        if first.is_none() && !option_disabled(d, n) { first = n }
+        n = option_from(d, select, d.next_skipping(n, select))
+    }
+    if first.is_some() { html_flag(mut d, first, dom.F_CHECKED, true) }
+}
+
+priv fn sync_choice(mut d: dom.Document, select: base.NodeId, structural: bool, preferred: base.NodeId = base.NO_NODE) {
+    if select.is_none() || d.at(select).flags & dom.F_PARSER_OPEN != 0 { return }
     let multiple = has_html(d, select, "multiple")
-    if multiple && !structural { return }
+    if !multiple { sync_single(mut d, select, preferred) }
+    if !d.has_selected_content || d.clone_bytes == 0 || multiple && !structural { return }
     let targets: Vec<base.NodeId> = []
     let n = d.at(select).first
     while n.is_some() {
@@ -336,12 +363,12 @@ priv fn sync_choice(mut d: dom.Document, select: base.NodeId, structural: bool) 
     for target in targets { html.refresh_content(mut d, target, choices, multiple) }
 }
 
-priv fn select_tree_changed(mut d: dom.Document, n: base.NodeId) {
-    if !d.has_selected_content { return }
+priv fn select_tree_changed(mut d: dom.Document, n: base.NodeId, preferred: base.NodeId) {
+    // Options may be inside ordinary wrappers, including when a removal leaves no preferred option.
     let p = n
     while p.is_some() {
         match html_tag(d, p) {
-            "select" => { sync_choice(mut d, p, true); return }
+            "select" => { sync_choice(mut d, p, true, preferred); return }
             "option" | "datalist" | "selectedcontent" => return
             _ => {}
         }
@@ -352,17 +379,22 @@ priv fn select_tree_changed(mut d: dom.Document, n: base.NodeId) {
 priv fn selection_attribute(mut d: dom.Document, n: base.NodeId, name: base.Atom) {
     if d.is_element(n, base.atom.SELECT) && (name == base.atom.MULTIPLE || name == base.atom.SIZE) {
         html_flag(mut d, n, dom.F_CHECKED_DIRTY, false)
+        // A multiple select shows its first choice as its value. Keep that
+        // choice when switching to single, clearing the other selected bits.
+        if name == base.atom.MULTIPLE && !d.has_attr(n, name) {
+            for option in select_items(d, n) {
+                if option_marked(d, option) { sync_choice(mut d, n, true, option); return }
+            }
+        }
         sync_choice(mut d, n, true)
     } else if (name == base.atom.SELECTED || name == base.atom.DISABLED) && (d.is_element(n, base.atom.OPTION) || d.is_element(n, base.atom.OPTGROUP)) {
         let parent = option_select(d, n, d.is_element(n, base.atom.OPTION))
-        if parent.is_some() {
-            if name == base.atom.SELECTED && d.is_element(n, base.atom.OPTION) && d.has_attr(n, name) && d.at(n).flags & dom.F_CHECKED_DIRTY == 0 && !has_html(d, parent, "multiple") {
-                let items = select_items(d, parent)
-                for other in items {
-                    if other != n && option_marked(d, other) { option_mark(mut d, other, false) }
-                }
-            }
-            sync_choice(mut d, parent, false)
+        let preferred = base.NO_NODE
+        if name == base.atom.SELECTED && d.is_element(n, base.atom.OPTION) && d.at(n).flags & dom.F_CHECKED_DIRTY == 0 {
+            let on = d.has_attr(n, name)
+            html_flag(mut d, n, dom.F_CHECKED, on)
+            if on { preferred = n }
         }
+        if parent.is_some() { sync_choice(mut d, parent, false, preferred) }
     }
 }

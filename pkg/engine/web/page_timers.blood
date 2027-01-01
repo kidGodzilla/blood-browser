@@ -119,6 +119,8 @@ pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
     defer { rt.host.view.scripts.write_depth -= 1 }
     let first = rt.host.doc.changes.len()
     let made = rt.host.doc.nodes.len()
+    // Written markup (even a partial meta tag) is absent from the cloned input.
+    invalidate_ahead(mut rt.host)
     let step = rt.host.view.parser[0].write(mut rt.host.doc, text)
     loop {
         parser_edits(mut rt.host, first)
@@ -145,7 +147,8 @@ pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
             defer { rt.realm = back }
             let place = rt.host.doc.url.clone()
             let _ = rt.eval_script(src, place) catch { js.Throw { v } => {
-                if rt.terminated { let why = rt.format_uncaught(v); rt.host.note(why) } else { report_script_error(mut rt, v, ix) }
+                let unparsed = rt.unparsed
+                if rt.terminated { let why = rt.format_uncaught(v); rt.host.note(why) } else { report_script_error(mut rt, v, ix, unparsed) }
                 js.UNDEFINED
             } }
             // A written script can open a replacement document or close this parser.

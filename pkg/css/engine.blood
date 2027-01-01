@@ -92,6 +92,8 @@ pub struct Engine {
     /// `dirty` for no other reason than sheets.
     priv sheets_only:bool = false
     priv escapes: Escapes = Escapes {}
+    /// Some selector looks at `Document.form_state`: have them ready before styles are made.
+    pub reads_forms: bool = false
     priv selective:bool = true
     /// How far the animations of an element or pseudo-element are, lowest first: animate.blood.
     priv anims: Map<(u32, Pseudo), Vec<AnimSample>> = Map.new()
@@ -354,6 +356,7 @@ priv fn index_named(mut m:Map<str,Vec<Ref>>, move name:str, r:Ref) {
 
 /// How far a change of what `sel` looks at can be seen.
 priv fn reach_of(mut e:Engine, sel:Selector) {
+    e.reads_forms = e.reads_forms || reads_forms(sel)
     if !sel.contextual && sel.inline_deps & 2 == 0 { return }
     dependencies(mut e.escapes,sel,false)
     watch_structure(mut e.watches,sel,0,subjects_of(sel),true)
@@ -361,6 +364,7 @@ priv fn reach_of(mut e:Engine, sel:Selector) {
 
 /// The same for a selector that decides for all of a rule's.
 priv fn scope_reach(mut e:Engine, sel:Selector, rules:SelectorList) {
+    e.reads_forms = e.reads_forms || reads_forms(sel)
     if !sel.contextual && sel.inline_deps & 2 == 0 { return }
     dependencies(mut e.escapes,sel,false)
     for s in rules.items { watch_structure(mut e.watches,sel,0,subjects_of(s),false) }
@@ -443,6 +447,7 @@ priv fn reindex(mut e: Engine) {
     e.registrations.clear()
     e.cyclic.clear()
     e.escapes = Escapes {}
+    e.reads_forms = false
     let layers = layer_ranks(e.sheets,e.author_start)
     let reg_ranks: Map<str,u32> = Map.new()
     let vars = !e.reader || reader_vars(e)

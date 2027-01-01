@@ -112,6 +112,51 @@ t('events go only to sessions that asked', async ({ cdp, eq }) => { const p = aw
 t('discovery tells of targets', async ({ cdp, eq, ok }) => { await cdp.send('Target.setDiscoverTargets', { discover: true }); const p = await cdp.page(); ok(cdp.events.some(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === p.targetId)); await cdp.send('Target.closeTarget', { targetId: p.targetId }); const d = await cdp.wait('Target.targetDestroyed'); eq(d.params.targetId, p.targetId); });
 t('auto-attach holds a page until it is let go', async ({ cdp, base, eq }) => { await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); cdp.events.length = 0; const { targetId } = await cdp.send('Target.createTarget', { url: base + '/?held' }); const a = await cdp.waitAny(m => m.method === 'Target.attachedToTarget' && m.params.targetInfo.targetId === targetId); eq(a.params.waitingForDebugger, true); const s = a.params.sessionId; await sleep(100); await cdp.send('Runtime.runIfWaitingForDebugger', {}, s); let title; for (let i = 0; i < 100 && title !== 'Home'; i++) { await sleep(20); title = (await cdp.send('Runtime.evaluate', { expression: 'document.title' }, s).catch(() => ({ result: {} }))).result.value; } eq(title, 'Home'); });
 t('a context closes its pages', async ({ cdp, eq }) => { const { browserContextId } = await cdp.send('Target.createBrowserContext'); const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }); await cdp.send('Target.disposeBrowserContext', { browserContextId }); eq((await cdp.send('Target.getTargets')).targetInfos.some(x => x.targetId === targetId), false); const e = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }).catch(e => e); eq(e instanceof Error, true); });
+for (const [method, how] of [['Target.closeTarget', 'closed by the client'], ['Page.close', 'closed through its session']]) t(`a page ${how} keeps what pagehide saves and sends`, async ({ cdp, eq }) => {
+  const beacons = [];
+  const site = http.createServer((req, res) => { if (req.method === 'POST') beacons.push(req.url); res.setHeader('content-type', 'text/html'); res.end('<title>x</title>'); });
+  await new Promise(r => site.listen(0, '127.0.0.1', r));
+  try {
+    const url = `http://127.0.0.1:${site.address().port}/`;
+    const open = async () => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.navigate', { url }); await p.wait('Page.loadEventFired'); return p; };
+    const other = await open(), p = await open();
+    await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { localStorage.setItem('left', 'saved'); navigator.sendBeacon('/beacon'); }); 0" });
+    if (method === 'Page.close') await p.send(method); else await cdp.send(method, { targetId: p.targetId });
+    let left; for (let i = 0; i < 100 && !(left && beacons.length); i++) { await sleep(20); left = (await other.send('Runtime.evaluate', { expression: "localStorage.getItem('left')" })).result.value; }
+    eq([left, beacons], ['saved', ['/beacon']]);
+  } finally { site.closeAllConnections(); site.close(); }
+});
+t('Page.close publishes a cookie set in pagehide without a beacon', async ({ cdp, base, eq }) => {
+  const open = async () => {
+    const p = await cdp.page();
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: base + '/' });
+    await p.wait('Page.loadEventFired');
+    return p;
+  };
+  const peer = await open(), p = await open();
+  await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { document.cookie = 'onclose=yes; Path=/'; })" });
+  await p.send('Page.close');
+  let saved = false;
+  for (let i = 0; i < 50 && !saved; i++) {
+    await sleep(20);
+    saved = (await peer.send('Runtime.evaluate', { expression: "document.cookie.includes('onclose=yes')" })).result.value;
+  }
+  eq(saved, true);
+});
+t('Page.close bounds a slow pagehide handler', async ({ cdp, base, ok }) => {
+  await cdp.send('Target.setDiscoverTargets', { discover: true });
+  const p = await cdp.page();
+  await p.send('Page.enable');
+  await p.send('Page.navigate', { url: base + '/' });
+  await p.wait('Page.loadEventFired');
+  await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { const end = Date.now() + 2000; while (Date.now() < end) {} })" });
+  const start = Date.now();
+  await p.send('Page.close');
+  const gone = () => cdp.events.some(e => e.method === 'Target.targetDestroyed' && e.params.targetId === p.targetId);
+  while (!gone() && Date.now() - start < 1500) await sleep(20);
+  ok(gone() && Date.now() - start < 1500);
+});
 t('a page stuck in a loop can be closed', async ({ cdp, eq }) => { const p = await cdp.page(); p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(() => {}); await sleep(50); eq((await cdp.send('Target.closeTarget', { targetId: p.targetId })).success, true); });
 t('evaluate with a timeout stops a loop', async ({ cdp, ok, eq }) => { const p = await cdp.page(); const r = await p.send('Runtime.evaluate', { expression: 'for(;;);', timeout: 100 }).catch(e => e); ok(r instanceof Error || r.exceptionDetails); eq((await p.send('Runtime.evaluate', { expression: '7' })).result.value, 7); });
 t('a crashed page says so', async ({ cdp, ok, eq }) => { const p = await cdp.page(); await p.send('Inspector.enable'); p.send('Page.crash').catch(() => {}); ok(await p.wait('Inspector.targetCrashed')); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });

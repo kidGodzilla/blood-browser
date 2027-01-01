@@ -6,6 +6,7 @@ priv fn event_id(ev: net.Event) -> u64 {
         .UploadReady(id) => id.raw
         .Uploads { id, .. } => id.raw
         .Preflight(_) => 0
+        .FormViolation { id, .. } => id.raw
         .Head { id, .. } => id.raw
         .Data { id, .. } => id.raw
         .Done { id, .. } => id.raw
@@ -28,6 +29,16 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
     let id = event_id(ev)
     if id == net.WIRE.raw {
         if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
+        return
+    }
+    // DevTools owns its provisional navigation until commit. It does not
+    // yet have a loader entry. Match the source document's token instead.
+    if ev is .FormViolation { doc: source, page, origin, policy, report, .. } {
+        if source >= h.documents() || page == 0 || frame_view(h, source).form_page != page || frame_view(h, source).retired { return }
+        let back = h.at
+        h.enter(source)
+        csp_breach(mut h, "form-action", policy, origin, report, base.NO_NODE)
+        h.enter(back)
         return
     }
     if h.o.trace_turns {

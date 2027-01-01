@@ -48,7 +48,7 @@ def session(i):
     try:
         info = command('POST', '/session', dict(capabilities=dict(alwaysMatch={
             'browserName': 'chrome', 'webSocketUrl': True,
-            'goog:chromeOptions': {'args': ['--headless']}})))
+            'goog:chromeOptions': {'args': ['--headless', '--user-agent=Native/1', '--lang=fr-FR']}})))
         url = '/session/' + info['sessionId']
         caps = info['capabilities']
         assert caps['platformName'] == expected, caps['platformName']
@@ -57,6 +57,8 @@ def session(i):
         command('POST', url + '/url', dict(url='data:text/html,<title>' + title + '</title><p>ok</p>'))
         barrier.wait()
         assert command('GET', url + '/title') == title
+        seen = command('POST', url + '/execute/sync', dict(script='return [navigator.userAgent, navigator.language]', args=[]))
+        assert seen == ['Native/1', 'fr-FR'], seen
         assert command('GET', url + '/screenshot').startswith('iVBORw0KGgo')
         # An async script answers with its callback or with a promise that it returns.
         for script, want in [('arguments[0](42)', 42), ('return Promise.resolve(43)', 43),

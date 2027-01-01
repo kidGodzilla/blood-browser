@@ -51,6 +51,10 @@ All notable changes to Blood Browser are documented in this file.
   without touching the field when a control can't hold the value.
 - MCP and agent tools find controls by role and name on a freshly opened page,
   before anything else has laid it out.
+- Markdown no longer turns check marks and crosses in comparison tables around. An icon
+  labelled "Not included" became a check mark, and a check mark with a class such as
+  `gap-x-3` became a cross. Such labels are written out, and text for screen readers tells
+  what an unknown icon means.
 - Clicks go through the parts of an element that `clip-path` cuts away.
 
 The repository's earlier history does not provide a maintained changelog. See

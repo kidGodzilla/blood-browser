@@ -336,6 +336,9 @@ pub linear struct Runtime {
     /// What was thrown last without a stack to tell where, and where that was: file, line and column from 1.
     pub thrown: Value = UNDEFINED
     pub thrown_at: Option<(str, u32, u32)> = .None
+    /// Only for the host evaluation that failed to parse. Keep Throw one word:
+    /// widening it costs native stack at every level of recursive JS calls.
+    pub unparsed: bool = false
     pub made_at: u64 = 0
     pub random: u64
     /// Set from supplied TZif bytes before running scripts. UTC unless configured.

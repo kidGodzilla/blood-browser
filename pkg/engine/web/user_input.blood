@@ -91,6 +91,28 @@ pub fn user_focusable(mut h: Host, n: base.NodeId) -> bool { input_focusable(mut
 
 pub fn user_focus(mut rt: js.Runtime, n: base.NodeId) { HTMLOrSVGOrMathMLElement_focus(mut rt, n, FocusOptions {}) }
 
+/// Focus `n` for WebDriver's keys. Unless it was the active element already, they go after its content.
+/// As in ChromeDriver, numbers and addresses keep the caret that the focus gives them: scripts can't move it.
+pub fn user_focus_end(mut rt: js.Runtime, n: base.NodeId) {
+    let root = rt.host.doc.root_of(n)
+    if DocumentOrShadowRoot_active_element(rt, root) == n { user_focus(mut rt, n); return }
+    user_focus(mut rt, n)
+    // Focus listeners can change the content or move focus elsewhere.
+    if input_focused(rt.host) != n { return }
+    if is_field(rt.host.doc, n) {
+        if !text_control(rt.host.doc, n) { return }
+        let end = html_units(control_text(rt, n))
+        select_range(mut rt, n, end, end, "none") catch { js.Throw { .. } => return }
+    } else if ElementContentEditable_is_content_editable(rt.host.doc, n) && input_focusable(mut rt.host, n) {
+        let c = caret_spots(mut rt.host, n)
+        let k = c.list.len()
+        // White space that ends the content isn't shown.
+        if k > 0 && c.list[k - 1].kind is .Char && c.list[k - 1].ch == ' ' && !keeps_space(rt.host, c.list[k - 1].at.node) { k -= 1 }
+        let end = caret_place(c, k)
+        select_between(mut rt, end, end)
+    }
+}
+
 pub fn user_resized(mut rt: js.Runtime) { let _ = fire_event(mut rt, WINDOW, "resize", false, false, false) }
 
 priv fn hold(mut rt: js.Runtime, p: Pointer) {
@@ -534,20 +556,40 @@ pub fn user_text(mut rt: js.Runtime, text: str) {
 /// A person did something. What only they may start is allowed for a while.
 priv fn activate(mut h: Host) {
     dialog_gesture(mut h)
-    h.html_api.activated = now()
-    h.html_api.ever_active = true
+    let at = h.at
+    let stamp = now()
+    // Notify ancestors and same-origin documents in this window, including
+    // sibling frames. Distinct opaque origins never match via the string "null".
+    let top = frame_top(h, at)
+    let principal = frame_principal(h, at)
+    let origin = frame_origin(h, at)
+    for doc in 0..h.documents() {
+        if frame_view(h, doc).retired || frame_top(h, doc) != top { continue }
+        if doc == at || nested_within(h, at, doc) || frame_principal(h, doc) == principal ||
+            (origin != "null" && frame_origin(h, doc) == origin) {
+            h.view_at(doc) { v => { v.activated = stamp; v.ever_active = true } }
+        }
+    }
 }
 pub fn Page.user_gesture(mut p: Page) { activate(mut p.host) }
-priv fn user_active(h: Host) -> bool { h.html_api.activated != 0 && now() - h.html_api.activated < 5_000_000_000 }
+/// While a script heap is open, the active document lives on the runtime host.
+pub fn Host.user_gesture(mut h: Host) { activate(mut h) }
+priv fn user_active(h: Host) -> bool { source_user_active(h, h.at) }
 /// Use the activation up, if there is one.
 priv fn take_activation(mut h: Host) -> bool {
-    let yes = user_active(h)
-    h.html_api.activated = 0
-    yes
+    if !user_active(h) { return false }
+    // Consumption is window-wide. Sticky activation remains on each view.
+    let top = frame_top(h, h.at)
+    for doc in 0..h.documents() {
+        if !frame_view(h, doc).retired && frame_top(h, doc) == top {
+            h.view_at(doc) { v => v.activated = 0 }
+        }
+    }
+    true
 }
 
 pub fn Navigator_user_activation(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_USER_ACTIVATION) }
-pub fn UserActivation_has_been_active(rt: js.Runtime) -> bool { rt.host.html_api.ever_active }
+pub fn UserActivation_has_been_active(rt: js.Runtime) -> bool { rt.host.view.ever_active }
 pub fn UserActivation_is_active(rt: js.Runtime) -> bool { user_active(rt.host) }
 
 /// Take the focus on through the frames, after a Tab in document `doc` that left it.
@@ -583,17 +625,18 @@ pub fn user_files(mut rt: js.Runtime, n: base.NodeId, move files: Vec<Upload>, a
 
 /// Where scripts and links asked document `doc` to go by now, as the request to make.
 pub fn Page.take_navigation(mut p: Page, doc: u32) -> Option<net.Request> {
-    for top in mut p.host.tops {
-        if top.doc == doc && top.submission.is_some() { return std.mem.take(mut top.submission) }
-    }
+    let opening = take_opening(mut p.host, doc)
+    if opening.is_some() { return move opening }
     if p.host.html_api.nav_doc == doc {
         let form = std.mem.take(mut p.host.html_api.navigation)
         if form is .Some(r) { return .Some(r.clone()) }
     }
     let back = p.host.at
     p.host.enter(doc)
+    let form = take_frame_form(mut p.host.view)
     let ix = p.host.view.scripts.realm
     p.host.enter(back)
+    if form.is_some() { return move form }
     if ix == NO_SLOT || ix >= p.runtimes.len_linear() { return .None }
     let nav = std.mem.replace(mut p.runtimes[ix].host.events.navigation, .None)
     let .Some(pair) = nav else { return .None }

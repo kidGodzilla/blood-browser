@@ -3,6 +3,30 @@ namespace css
 @derive(Copy, Show)
 pub struct BadSelector {}
 pub struct SelectorList { priv items: Vec<Selector> = [] }
+/// Whether it asks for something in `Document.form_state`, which then has to be up to date.
+pub fn SelectorList.reads_forms(l: SelectorList) -> bool {
+    for s in l.items { if reads_forms(s) { return true } }
+    false
+}
+/// Whether it asks that only of the element that it is matched with.
+pub fn SelectorList.reads_own_form(l: SelectorList) -> bool {
+    for s in l.items {
+        let last = s.parts.len() - 1
+        for i in 0..s.parts.len() {
+            for t in s.parts[i].tests { if t.sub.reads_forms() || i != last && reads_form(t.k) { return false } }
+        }
+    }
+    true
+}
+priv fn reads_form(k: u16) -> bool { k is kw.VALID | kw.INVALID | kw.IN_RANGE | kw.OUT_OF_RANGE | kw.PLACEHOLDER_SHOWN }
+priv fn reads_forms(s: Selector) -> bool {
+    for c in s.parts {
+        for t in c.tests {
+            if reads_form(t.k) || t.sub.reads_forms() { return true }
+        }
+    }
+    false
+}
 /// A list that matches nothing.
 pub fn SelectorList.empty() -> SelectorList { SelectorList {} }
 

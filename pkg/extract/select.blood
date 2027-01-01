@@ -145,7 +145,8 @@ priv fn field_value(d: dom.Document, styles: Option<view css.Styles>, n: base.No
         if node.kind is .Element && node.name == base.atom.TITLE {
             s = collapse(d.text_content(n))
         } else {
-            s = text_with_lookup(d, styles, Options {}, n, mut state.text)
+            let (value, _) = text_with_lookup(d, styles, Options {}, n, mut state.text)
+            s = move value
         }
     } else { return "null" }
     let pattern = option(v, "regex")

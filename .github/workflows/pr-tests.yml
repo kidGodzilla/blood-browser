@@ -3,7 +3,8 @@ name: PR tests
 # Run every test gate for every pull-request revision, without path filters.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    # Not `edited`: bots rewrite descriptions, and that is no new code to test.
+    types: [opened, synchronize, reopened]
   merge_group:
 
 # Only cancel duplicate runs of the same tested ref and merge SHA. An old

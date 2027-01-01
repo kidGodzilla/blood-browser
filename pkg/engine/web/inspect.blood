@@ -105,6 +105,8 @@ pub linear struct Tools {
     /// What `navigator` says instead of the truth, "" for that.
     pub agent: str = ""
     pub language: str = ""
+    /// All that `navigator.languages` lists, `language` first.
+    pub languages: Vec<str> = []
     pub platform: str = ""
     pub client_hints: std.json.Value = .Null
     pub offline: bool = false
@@ -283,6 +285,8 @@ pub fn Page.close_heap(mut p: Page, h: Heap) {
 
 /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
 pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
+    // Named GETs must be taken as requests, never as URL-only refreshes.
+    if frame_view(p.host, doc).refresh is .Some(q) && q.2.form.is_some() { return .None }
     let back = p.host.at
     p.host.enter(doc)
     let r = std.mem.take(mut p.host.view.refresh)
@@ -468,7 +472,7 @@ pub fn Page.unroot(mut p: Page, doc: u32, r: js.Root) {
 
 /// Run promise jobs, and report what nobody caught.
 priv fn tools_jobs(mut rt: js.Runtime) {
-    rt.run_jobs() catch { js.Throw { v } => report_event_error(mut rt, v) }
+    every_job(mut rt) catch { js.Throw { v } => report_event_error(mut rt, v) }
     event_rejections(mut rt)
 }
 
@@ -630,8 +634,11 @@ priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
         let kind: str = match id - TOOL_DIALOGS { 0 => "alert", 1 => "confirm", _ => "prompt" }
         let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
         let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
-        // A page on its way out gets no answer, as in Chrome.
-        let d = if rt.host.view.leaving { Dialog { kind: base.own(kind), message, fallback } } else { ask_dialog(mut rt.host, kind, message, fallback) }
+        // These bindings replace the window methods. Don't notify the client
+        // for sandboxed dialogs or a page on its way out.
+        let d = if rt.host.view.no_modals || rt.host.view.leaving {
+            Dialog { kind: base.own(kind), message, fallback }
+        } else { ask_dialog(mut rt.host, kind, message, fallback) }
         return match id - TOOL_DIALOGS {
             0 => js.UNDEFINED
             1 => js.Value.bool(d.accepted)
