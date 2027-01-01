@@ -197,6 +197,15 @@ try {
   );
   assert.equal(ov.params.overflow, true);
   assert.ok(ov.params.requiredBytes >= 320 * 240 * 4);
+  // The overflow is said once for a size, not on every tick.
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(
+    cdp.events.filter(
+      (e) => e.method === 'Blood.framebufferReady' && e.params.overflow && e.params.requiredBytes === ov.params.requiredBytes,
+    ).length,
+    0,
+    'an unchanged overflow must not repeat',
+  );
 
   // 3. Pipelined double re-attach: both succeed in order and earlier backing files are unlinked.
   const slotBytes = 512 * 1024;
@@ -524,6 +533,33 @@ try {
         e.params.seq > bgFrame.params.seq,
       400,
       'idle poll must not duplicate unchanged frame',
+    ),
+  );
+
+  // A running animation that changes no pixel must not re-emit either.
+  await cdp.send(
+    'Runtime.evaluate',
+    {
+      expression: `(() => {
+        const s = document.createElement('style');
+        s.textContent = '@keyframes spin { to { transform: rotate(360deg) } } #spin { position: absolute; left: -500px; top: -500px; width: 10px; height: 10px; animation: spin 1s linear infinite }';
+        document.head.append(s);
+        const d = document.createElement('div');
+        d.id = 'spin';
+        document.body.append(d);
+      })()`,
+    },
+    sessionId,
+  );
+  await assert.rejects(
+    cdp.waitEvent(
+      (e) =>
+        e.sessionId === sessionId &&
+        e.method === 'Blood.framebufferReady' &&
+        !e.params.overflow &&
+        e.params.seq > bgFrame.params.seq,
+      500,
+      'an off-screen animation must not duplicate unchanged frames',
     ),
   );
 

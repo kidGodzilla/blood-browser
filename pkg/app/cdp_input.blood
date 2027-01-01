@@ -21,6 +21,8 @@ priv struct InputState {
     pointer_in: bool = false
     /// Last `page_marks` at which stationary pointer state was refreshed.
     pointer_marks: u64 = 0
+    /// When that refresh ran.
+    pointer_at: u64 = 0
 }
 
 priv const MOD_ALT: u64 = 1

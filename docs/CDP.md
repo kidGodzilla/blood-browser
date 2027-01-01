@@ -334,6 +334,11 @@ and base64 encoding for native GUI shells.
   `width`, `height`, `deviceScaleFactor`, `viewportWidth`, `viewportHeight`,
   `scrollX`, `scrollY`, `contentWidth`, `contentHeight`, `cursor`, `hoverUrl`,
   `caret` (`{ x, y, h }` or `null`), and `timestamp`.
+  An overflow is reported once for each `requiredBytes`; re-attach with larger
+  slots. A frame identical to the last one, metadata included, is not sent.
+- `Blood.framebufferError({ message })` fires once when a frame cannot be
+  written to the backing file, for example on a full disk; frames resume by
+  themselves if a later write succeeds.
 - `Blood.framebufferAck({ seq })` acknowledges frames up to `seq` so backpressure
   can advance (`maxFramesInFlight` defaults to `max(1, slots - 1)`). Duplicate
   or out-of-range `seq` values are ignored.

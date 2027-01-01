@@ -25,11 +25,16 @@ priv struct Framebuffer {
     at: u64 = 0
     next_at: u64 = 0
     dirty: bool = true
+    /// Size of the frame last reported as too large for a slot, 0 once a frame fits.
+    over: u64 = 0
+    /// The last write to the backing file failed, and the client was told.
+    failed: bool = false
 }
 
 priv const FB_MIN_SLOT: u64 = 4096
 priv const FB_MAX_SLOT: u64 = 268_435_456
 priv const FB_LOOK: u64 = 250_000_000
+priv const FB_POINTER_GAP: u64 = 16_000_000
 
 /// Remove any front-owned framebuffer backing files belonging to session `s`.
 priv fn front_release_fb(mut f: Front, s: u32) needs { std.sys.Fs } {
@@ -113,6 +118,8 @@ priv fn fb_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: st
         "Blood.attachFramebuffer" => {
             let path = j_str(v, "path")
             if path.is_empty() { fail cdp_params("path is required") }
+            // The front process names every backing file. Refuse any other path, whatever route brought it.
+            if !path.contains("blood-fb-") || !path.ends_with(".rgba") { fail cdp_params("path is not a browser-managed framebuffer file") }
             let slot_bytes = j_num(v, "slotBytes", 0.0).to_u64()
             if slot_bytes < FB_MIN_SLOT || slot_bytes > FB_MAX_SLOT {
                 fail cdp_params("slotBytes must be between $FB_MIN_SLOT and $FB_MAX_SLOT")
@@ -184,8 +191,10 @@ priv fn fb_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Rep
         return next
     }
     let marks = page_marks(mut p)
-    if c.input.pointer_in && c.input.pointer_marks != marks {
+    // A running animation changes the marks on every call; re-hit at frame rate, not on every turn.
+    if c.input.pointer_in && c.input.pointer_marks != marks && now >= c.input.pointer_at + FB_POINTER_GAP {
         c.input.pointer_marks = marks
+        c.input.pointer_at = now
         p.host.enter(p.top)
         p.host.ensure_layout()
         let (psz, _) = p.host.shown_size()
@@ -227,6 +236,13 @@ priv fn fb_schedule_next(mut fb: Framebuffer, loading: bool, user_dirty: bool, s
     fb.next_at = std.num.max(started + fb.gap, ended + min_yield)
 }
 
+/// Nothing could be sent. Look again at the idle pace: what stopped this frame rarely clears at once,
+/// and an unscheduled framebuffer would be due on every turn.
+priv fn fb_back_off(mut fb: Framebuffer, now: u64) {
+    fb.at = now
+    fb.next_at = now + FB_LOOK
+}
+
 priv fn caret_eq(a: Option<base.Rect>, b: Option<base.Rect>) -> bool {
     match a {
         .None => b.is_none()
@@ -262,13 +278,13 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     p.host.enter(p.top)
     p.host.ensure_layout()
     let (size, zoom) = p.host.shown_size()
-    if size.w <= 0.0 || size.h <= 0.0 { return }
+    if size.w <= 0.0 || size.h <= 0.0 { fb_back_off(mut c.fbs[i], std.perf.now_ns()); return }
     let was = p.host.o.scale
     let eff_scale = if was > 0.0 { was } else { 1.0 }
     let fit = zoom.to_f64()
     if c.fbs[i].width > 0.0 { fit = std.f64.min(fit, c.fbs[i].width / (size.w * eff_scale).to_f64()) }
     if c.fbs[i].height > 0.0 { fit = std.f64.min(fit, c.fbs[i].height / (size.h * eff_scale).to_f64()) }
-    if !fit.is_finite() || fit <= 0.0 { return }
+    if !fit.is_finite() || fit <= 0.0 { fb_back_off(mut c.fbs[i], std.perf.now_ns()); return }
     let dpr = eff_scale * fit.to_f32()
     // `paint.render_jobs` replaces scales <= 0.01 (or >= 100) with 1.0; render at a
     // supported scale and box-downsample when a tiny `maxWidth`/`maxHeight` cap demands less.
@@ -289,7 +305,7 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     let bm = match move shot {
         .Ok(m) => move m
         .Err(_) => {
-            fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
+            fb_back_off(mut c.fbs[i], std.perf.now_ns())
             return
         }
     }
@@ -303,8 +319,24 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     let raster.Bitmap { w, h, px } = move bm
     if !changed { fb_refresh_pointer(mut c, mut p, size) }
     let caret = fb_focused_caret(mut p)
-    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
-    if !changed && c.fbs[i].emitted > 0 && hash == c.fbs[i].hash && caret_eq(c.fbs[i].last_caret, caret) {
+    // The pixels and everything else the event reports. A frame that repeats the last one is not sent,
+    // however the page changed: an animation off screen changes the marks and no pixel.
+    let sig = std.bytes.Bytes.new()
+    sig.push_u64_le(std.bytes.load_u64_le(std.hash.blake3(px), 0))
+    sig.push_u32_le(w)
+    sig.push_u32_le(h)
+    sig.push_u32_le(dpr.to_bits())
+    sig.push_u32_le(size.w.to_bits())
+    sig.push_u32_le(size.h.to_bits())
+    sig.push_u32_le(clip.x.to_bits())
+    sig.push_u32_le(clip.y.to_bits())
+    sig.push_u32_le(content_w.to_bits())
+    sig.push_u32_le(content_h.to_bits())
+    sig.push_str(c.input.cursor)
+    sig.push_byte(0)
+    sig.push_str(c.input.hover_url)
+    let hash = std.bytes.load_u64_le(std.hash.blake3(sig), 0)
+    if c.fbs[i].emitted > 0 && hash == c.fbs[i].hash && caret_eq(c.fbs[i].last_caret, caret) {
         p.host.paint_cache.keep_spare(move px)
         fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
         return
@@ -318,17 +350,30 @@ priv fn fb_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64, changed: bool) n
     if px.len() > c.fbs[i].slot_bytes {
         let req = px.len()
         p.host.paint_cache.keep_spare(move px)
-        fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
+        fb_back_off(mut c.fbs[i], std.perf.now_ns())
+        // Said once for each size: the client re-attaches, and no acknowledgment slows a repeat.
+        if req == c.fbs[i].over { return }
+        c.fbs[i].over = req
         c.emit_to(session, "Blood.framebufferReady", "{\"seq\":${c.fbs[i].sent},\"overflow\":true,\"requiredBytes\":$req,\"slot\":0,\"offset\":0,\"byteLength\":0,\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${num(dpr.to_f64())},\"viewportWidth\":${num(size.w.to_f64())},\"viewportHeight\":${num(size.h.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"contentWidth\":${num(content_w.to_f64())},\"contentHeight\":${num(content_h.to_f64())},\"cursor\":${q(c.input.cursor)},\"hoverUrl\":${q(c.input.hover_url)},\"caret\":$caret_json,\"timestamp\":${num(at)}}")
         return
     }
+    c.fbs[i].over = 0
     let slot = (c.fbs[i].emitted % c.fbs[i].slots.to_u64()).to_u32()
     let offset = slot.to_u64() * c.fbs[i].slot_bytes
     let byte_len = px.len()
     let wrote = Replies.fb_write(c.fbs[i].fd, offset, px)
     p.host.paint_cache.keep_spare(move px)
     fb_schedule_next(mut c.fbs[i], loading, user_dirty, started, std.perf.now_ns())
-    if !wrote { return }
+    if !wrote {
+        // The file is sparse, so a full disk shows only here.
+        fb_back_off(mut c.fbs[i], std.perf.now_ns())
+        if !c.fbs[i].failed {
+            c.fbs[i].failed = true
+            c.emit_to(session, "Blood.framebufferError", "{\"message\":\"Unable to write the frame to the backing file\"}")
+        }
+        return
+    }
+    c.fbs[i].failed = false
     c.fb_seq += 1
     let seq = c.fb_seq
     c.fbs[i].hash = hash
