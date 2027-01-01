@@ -1516,6 +1516,17 @@ fn handle_event(
             let _ = ev_tx.send(EngineEvent::FrameReady(f));
             true
         }
+        "Blood.framebufferError" => {
+            let _ = ev_tx.send(EngineEvent::FramebufferFailed {
+                session_id,
+                error: p
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("frame write failed")
+                    .to_string(),
+            });
+            true
+        }
         "Blood.pointerState" => {
             let cursor = p
                 .get("cursor")
